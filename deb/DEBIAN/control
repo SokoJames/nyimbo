@@ -1,0 +1,14 @@
+Package: nyimbo
+Version: 1.0.0
+Architecture: amd64
+Maintainer: Soko James <s0k0j4m3s@gmail.com>
+Depends: libxcb-cursor0, libgl1, libegl1
+Description: Know The Lyrics - Desktop lyrics player
+ Nyimbo is a professional desktop lyrics display application
+ featuring synced lyrics (LRC format), auto-download from LRCLIB,
+ playlist management, metadata editor, and floating lyrics widget.
+ .
+ Built with PyInstaller - no Python installation required.
+Section: sound
+Priority: optional
+Homepage: https://github.com/SokoJames/nyimbo

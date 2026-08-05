@@ -216,3 +216,12 @@ __marimo__/
 ehthumbs.db
 Thumbs.db
 Desktop.ini
+
+# Build outputs
+*.deb
+*.rpm
+*.zip
+*.tar.gz
+dist/
+build/
+*.spec

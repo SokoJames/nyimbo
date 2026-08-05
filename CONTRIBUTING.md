@@ -124,7 +124,7 @@ rm nyimbo_1.0.0_all.deb
 else
 
 ````bash
-./build_deb.sh
+./build_linux.sh
 ````
 
 #### Installation
@@ -135,7 +135,7 @@ dpkg -i nyimbo_1.0.0_all.deb
 ### Windows
 #### Build
 ````bash
-./build.bat
+./build_windows.bat
 ````
 
 ##### Inno Setup
@@ -145,7 +145,7 @@ dpkg -i nyimbo_1.0.0_all.deb
 1. Open Inno Setup Compiler
 2. Open the installer script
 3. Click **File** → **Open**
-4. Navigate to your project folder (where **build.bat** is)
+4. Navigate to your project folder (where **build_windows.bat** is)
 5. Select **installer.iss**
 6. Click **Open**
 7. Click **Build** → **Compile** (or press Ctrl+F9)

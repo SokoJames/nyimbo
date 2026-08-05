@@ -1,0 +1,22 @@
+#!/bin/bash
+set -e
+
+VERSION=$(cat /usr/share/nyimbo/version.txt 2>/dev/null | tr -d '[:space:]')
+if [ -z "$VERSION" ]; then
+    VERSION="unknown"
+fi
+
+ln -sf /usr/share/nyimbo/nyimbo /usr/local/bin/nyimbo 2>/dev/null || true
+chmod 755 /usr/share/nyimbo/nyimbo
+chmod 755 /usr/local/bin/nyimbo
+
+if command -v update-desktop-database &> /dev/null; then
+    update-desktop-database /usr/share/applications 2>/dev/null || true
+fi
+
+echo ""
+echo "Nyimbo v${VERSION} installed successfully!"
+echo "  Run: nyimbo"
+echo ""
+
+exit 0
