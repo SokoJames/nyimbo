@@ -4,7 +4,8 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QMenu, QFileDialog
 )
 from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtGui import QFont, QIcon, QKeyEvent
+from core.utils import resource_path
 
 
 class PlaylistPanel:
@@ -36,7 +37,7 @@ class PlaylistPanel:
         header_layout.addStretch()
         
         add_btn = QPushButton()
-        add_btn.setIcon(QIcon("assets/icons/folder-music.png"))
+        add_btn.setIcon(QIcon(resource_path("assets/icons/folder-music.png")))
         add_btn.setIconSize(QSize(18, 18))
         add_btn.setFixedSize(28, 28)
         add_btn.setToolTip("Add folder or files")
@@ -51,7 +52,18 @@ class PlaylistPanel:
         self.list_widget.itemDoubleClicked.connect(self.parent.playlist_item_clicked)
         self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._context_menu)
+        self.list_widget.keyPressEvent = self._list_key_press
         layout.addWidget(self.list_widget)
+    
+    def _list_key_press(self, event):
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            QListWidget.keyPressEvent(self.list_widget, event)
+        elif event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self.parent.keyPressEvent(event)
+        elif event.key() == Qt.Key.Key_Space:
+            self.parent.keyPressEvent(event)
+        else:
+            QListWidget.keyPressEvent(self.list_widget, event)
     
     def _add_files(self):
         """Open folder dialog first. If cancelled, open file dialog."""
@@ -88,7 +100,7 @@ class PlaylistPanel:
             return
         
         menu = QMenu(self.parent)
-        import_lrc = menu.addAction(QIcon("assets/icons/lyrics.png"), "Import Lyrics...")
+        import_lrc = menu.addAction(QIcon(resource_path("assets/icons/lyrics.png")), "Import Lyrics...")
         menu.addSeparator()
         remove_action = menu.addAction("Remove from Playlist")
         

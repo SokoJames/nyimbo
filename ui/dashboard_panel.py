@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QIcon, QPixmap
+from core.utils import resource_path
 
 
 class DashboardPanel:
@@ -32,7 +33,7 @@ class DashboardPanel:
         self.cover_label = QLabel()
         self.cover_label.setFixedSize(56, 56)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setPixmap(QPixmap("assets/icons/song.png").scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.cover_label.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         
         song_details = QVBoxLayout()
         song_details.setSpacing(2)
@@ -217,7 +218,7 @@ class DashboardPanel:
         self.meta_cover.setObjectName("metaCover")
         self.meta_cover.setFixedSize(120, 120)
         self.meta_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.meta_cover.setPixmap(QPixmap("assets/icons/song.png").scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         
         cover_btns = QVBoxLayout()
         cover_btns.setSpacing(5)

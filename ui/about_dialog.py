@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap, QDesktopServices
 from PyQt6.QtCore import QUrl
+from core.utils import resource_path
 
 
 class AboutPage(QWidget):
@@ -22,7 +23,7 @@ class AboutPage(QWidget):
         
         # Logo
         logo_label = QLabel()
-        logo_pixmap = QPixmap("assets/icons/logo.png")
+        logo_pixmap = QPixmap(resource_path("assets/icons/logo.png"))
         if not logo_pixmap.isNull():
             logo_label.setPixmap(logo_pixmap.scaled(80, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -109,14 +110,10 @@ class AboutPage(QWidget):
         if dark:
             bg = "#1a1a1a"
             text = "#e0e0e0"
-            btn_bg = "#2d2d2d"
-            btn_text = "#e0e0e0"
             link_color = "#4CAF50"
         else:
             bg = "#f5f5f5"
             text = "#333333"
-            btn_bg = "#e0e0e0"
-            btn_text = "#333333"
             link_color = "#0078d4"
         
         self.setStyleSheet(f"""

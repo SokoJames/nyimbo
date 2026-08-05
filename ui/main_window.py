@@ -15,6 +15,7 @@ from mutagen.mp4 import MP4Cover
 
 from core.audio_engine import AudioEngine
 from core.lyrics_engine import LyricsEngine
+from core.utils import resource_path
 from config.themes import get_theme
 from ui.header_toolbar import HeaderToolbar
 from ui.playlist_panel import PlaylistPanel
@@ -85,38 +86,38 @@ class MainWindow(QMainWindow):
         
         media_menu = menubar.addMenu("Media")
         
-        open_action = QAction(QIcon("assets/icons/file.png"), "Open File...", media_menu)
+        open_action = QAction(QIcon(resource_path("assets/icons/file.png")), "Open File...", media_menu)
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.open_file)
         media_menu.addAction(open_action)
         
-        open_folder_action = QAction(QIcon("assets/icons/folder-music.png"), "Open Folder...", media_menu)
+        open_folder_action = QAction(QIcon(resource_path("assets/icons/folder-music.png")), "Open Folder...", media_menu)
         open_folder_action.setShortcut("Ctrl+Shift+O")
         open_folder_action.triggered.connect(self.open_folder)
         media_menu.addAction(open_folder_action)
         
         media_menu.addSeparator()
         
-        open_lrc_action = QAction(QIcon("assets/icons/lyrics.png"), "Import Lyrics...", media_menu)
+        open_lrc_action = QAction(QIcon(resource_path("assets/icons/lyrics.png")), "Import Lyrics...", media_menu)
         open_lrc_action.setShortcut("Ctrl+L")
         open_lrc_action.triggered.connect(self.open_lrc_file)
         media_menu.addAction(open_lrc_action)
         
         media_menu.addSeparator()
         
-        quit_action = QAction(QIcon("assets/icons/exit.png"), "Quit", media_menu)
+        quit_action = QAction(QIcon(resource_path("assets/icons/exit.png")), "Quit", media_menu)
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         media_menu.addAction(quit_action)
         
         playback_menu = menubar.addMenu("Playback")
         
-        play_action = QAction(QIcon("assets/icons/play.png"), "Play/Pause", playback_menu)
+        play_action = QAction(QIcon(resource_path("assets/icons/play.png")), "Play/Pause", playback_menu)
         play_action.setShortcut("Space")
         play_action.triggered.connect(self.toggle_playback)
         playback_menu.addAction(play_action)
         
-        stop_action = QAction(QIcon("assets/icons/stop.png"), "Stop", playback_menu)
+        stop_action = QAction(QIcon(resource_path("assets/icons/stop.png")), "Stop", playback_menu)
         stop_action.triggered.connect(self.stop_playback)
         playback_menu.addAction(stop_action)
         
@@ -132,7 +133,7 @@ class MainWindow(QMainWindow):
         
         view_menu = menubar.addMenu("View")
         
-        self.theme_action = QAction(QIcon("assets/icons/theme.png"), "Switch to Light Mode", view_menu)
+        self.theme_action = QAction(QIcon(resource_path("assets/icons/theme.png")), "Switch to Light Mode", view_menu)
         self.theme_action.setShortcut("Ctrl+T")
         self.theme_action.triggered.connect(self.toggle_theme)
         view_menu.addAction(self.theme_action)
@@ -154,7 +155,7 @@ class MainWindow(QMainWindow):
         
         help_menu = menubar.addMenu("Help")
         
-        about_action = QAction(QIcon("assets/icons/about.png"), "About", help_menu)
+        about_action = QAction(QIcon(resource_path("assets/icons/about.png")), "About", help_menu)
         about_action.triggered.connect(self.show_about_page)
         help_menu.addAction(about_action)
     
@@ -349,7 +350,7 @@ class MainWindow(QMainWindow):
             scaled = pixmap.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.dashboard.meta_cover.setPixmap(scaled)
         except:
-            self.dashboard.meta_cover.setPixmap(QPixmap("assets/icons/song.png").scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.dashboard.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     
     def metadata_load_cover(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Images (*.png *.jpg *.jpeg)")
@@ -363,7 +364,7 @@ class MainWindow(QMainWindow):
     def metadata_remove_cover(self):
         self.new_cover_data = None
         self.original_cover = None
-        self.dashboard.meta_cover.setPixmap(QPixmap("assets/icons/song.png").scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.dashboard.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     
     def save_metadata(self):
         if not self.audio.file_path:
@@ -518,7 +519,7 @@ class MainWindow(QMainWindow):
         
         self.audio.play()
         self.timer.start()
-        self.header.set_play_icon(QIcon("assets/icons/pause.png"))
+        self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
         self.content_stack.setCurrentIndex(0)
     
     def _load_cover_art(self, file_path):
@@ -541,21 +542,21 @@ class MainWindow(QMainWindow):
                 self.dashboard.cover_label.setPixmap(pixmap.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                 return
         except: pass
-        self.dashboard.cover_label.setPixmap(QPixmap("assets/icons/song.png").scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.dashboard.cover_label.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     
     def toggle_playback(self):
         if not self.audio.file_path: self.open_file(); return
         if self.audio.is_playing:
             self.audio.pause(); self.timer.stop()
-            self.header.set_play_icon(QIcon("assets/icons/play.png"))
+            self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
         else:
             if self.seek_pending is not None: self.audio.seek(self.seek_pending); self.seek_pending = None
             self.audio.resume(); self.timer.start()
-            self.header.set_play_icon(QIcon("assets/icons/pause.png"))
+            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
     
     def stop_playback(self):
         self.timer.stop(); self.audio.stop()
-        self.header.set_play_icon(QIcon("assets/icons/play.png"))
+        self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
         self.dashboard.progress_slider.setValue(0); self.dashboard.current_time.setText("00:00")
         self.dashboard.prev_lyric.setText(""); self.dashboard.next_lyric.setText("")
         self.seek_pending = None
@@ -563,7 +564,7 @@ class MainWindow(QMainWindow):
     def skip_time(self, seconds):
         if self.audio.file_path:
             self.audio.seek(self.audio.get_position() + seconds)
-            if not self.timer.isActive(): self.timer.start(); self.header.set_play_icon(QIcon("assets/icons/pause.png"))
+            if not self.timer.isActive(): self.timer.start(); self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
     
     def on_slider_pressed(self): pass
     
@@ -583,7 +584,7 @@ class MainWindow(QMainWindow):
         icon = "high"
         for t, n in icons.items():
             if value <= t: icon = n; break
-        self.header.set_volume_icon(QIcon(f"assets/icons/audio-volume-{icon}.png"))
+        self.header.set_volume_icon(QIcon(resource_path(f"assets/icons/audio-volume-{icon}.png")))
     
     def change_font_size(self, size):
         self.dashboard.current_lyric.setFont(QFont("Segoe UI", size, QFont.Weight.Bold))
@@ -627,12 +628,43 @@ class MainWindow(QMainWindow):
                 self.playlist_panel.add_item(path)
                 if not self.audio.file_path: self.load_audio(path)
             break
-    
+
+    def prev_song(self):
+        """Play previous song in playlist"""
+        current_row = self.playlist_panel.list_widget.currentRow()
+        if current_row > 0:
+            self.playlist_panel.list_widget.setCurrentRow(current_row - 1)
+            item = self.playlist_panel.list_widget.currentItem()
+            if item:
+                self.load_audio(item.data(Qt.ItemDataRole.UserRole))
+
+    def next_song(self):
+        """Play next song in playlist"""
+        current_row = self.playlist_panel.list_widget.currentRow()
+        if current_row < self.playlist_panel.list_widget.count() - 1:
+            self.playlist_panel.list_widget.setCurrentRow(current_row + 1)
+            item = self.playlist_panel.list_widget.currentItem()
+            if item:
+                self.load_audio(item.data(Qt.ItemDataRole.UserRole))
+
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space: self.toggle_playback()
-        elif event.key() == Qt.Key.Key_Left: self.skip_time(-10)
-        elif event.key() == Qt.Key.Key_Right: self.skip_time(10)
-        else: super().keyPressEvent(event)
+        if not self.isActiveWindow():
+            super().keyPressEvent(event)
+            return
+    
+        if event.key() == Qt.Key.Key_Space:
+            self.toggle_playback()
+        elif event.key() == Qt.Key.Key_Left:
+            self.skip_time(-5)
+        elif event.key() == Qt.Key.Key_Right:
+            self.skip_time(5)
+        elif event.key() == Qt.Key.Key_Up:
+            self.header.volume_slider.setValue(min(100, self.header.volume_slider.value() + 5))
+        elif event.key() == Qt.Key.Key_Down:
+            self.header.volume_slider.setValue(max(0, self.header.volume_slider.value() - 5))
+        else:
+            super().keyPressEvent(event)
+    
     
     def closeEvent(self, event):
         self.floating_lyrics.close()
