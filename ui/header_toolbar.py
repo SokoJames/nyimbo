@@ -84,6 +84,20 @@ class HeaderToolbar:
         self.volume_slider.setFixedWidth(80)
         self.toolbar.addWidget(self.volume_slider)
         
+        # Font Size
+        self.font_btn = QToolButton()
+        self.font_btn.setIcon(QIcon(resource_path("assets/icons/preferences-desktop-font-2.png")))
+        self.font_btn.setText("Font")
+        self.font_btn.setToolTip("Change lyrics font size")
+        self.font_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        from PyQt6.QtWidgets import QMenu
+        font_menu = QMenu(self.font_btn)
+        for size in ["18", "20", "22", "24", "28", "32", "36"]:
+            action = font_menu.addAction(f"{size} pt")
+            action.triggered.connect(lambda checked, s=size: self.parent.change_font_size(int(s)))
+        self.font_btn.setMenu(font_menu)
+        self.toolbar.addWidget(self.font_btn)
+        
         # View Lyrics
         self.view_lyrics_btn = QToolButton()
         self.view_lyrics_btn.setText("Lyrics")
@@ -97,17 +111,6 @@ class HeaderToolbar:
         self.view_info_btn.setIcon(QIcon(resource_path("assets/icons/configurations.png")))
         self.view_info_btn.clicked.connect(lambda: self.parent.show_metadata_panel())
         self.toolbar.addWidget(self.view_info_btn)
-        
-        # Track info
-        self.track_info = QLabel("No track loaded")
-        self.track_info.setFont(QFont("Segoe UI", 10))
-        self.track_info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.toolbar.addWidget(self.track_info)
-        
-        # Time display
-        self.time_label = QLabel("--:-- / --:--")
-        self.time_label.setFont(QFont("Segoe UI", 10))
-        self.toolbar.addWidget(self.time_label)
     
     def get_toolbar(self):
         return self.toolbar
@@ -117,9 +120,3 @@ class HeaderToolbar:
     
     def set_volume_icon(self, icon):
         self.volume_btn.setIcon(icon)
-    
-    def set_track_info(self, text):
-        self.track_info.setText(text)
-    
-    def set_time(self, text):
-        self.time_label.setText(text)

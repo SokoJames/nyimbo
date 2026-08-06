@@ -31,7 +31,7 @@ class MainWindow(QMainWindow):
         
         self.audio = AudioEngine()
         self.lyrics_engine = LyricsEngine()
-        self.dark_mode = True
+        self.dark_mode = False
         self.original_cover = None
         self.new_cover_data = None
         self.repeat_mode = 0
@@ -123,13 +123,15 @@ class MainWindow(QMainWindow):
         
         playback_menu.addSeparator()
         
-        prev_action = QAction("Previous", playback_menu)
-        prev_action.triggered.connect(lambda: self.skip_time(-10))
-        playback_menu.addAction(prev_action)
-        
-        next_action = QAction("Next", playback_menu)
-        next_action.triggered.connect(lambda: self.skip_time(10))
-        playback_menu.addAction(next_action)
+        prev_song_action = QAction(QIcon(resource_path("assets/icons/media-skip-backward-6.png")), "Previous Song", playback_menu)
+        prev_song_action.setShortcut("P")
+        prev_song_action.triggered.connect(self.prev_song)
+        playback_menu.addAction(prev_song_action)
+
+        next_song_action = QAction(QIcon(resource_path("assets/icons/media-skip-forward-6.png")), "Next Song", playback_menu)
+        next_song_action.setShortcut("N")
+        next_song_action.triggered.connect(self.next_song)
+        playback_menu.addAction(next_song_action)
         
         view_menu = menubar.addMenu("View")
         
@@ -145,13 +147,6 @@ class MainWindow(QMainWindow):
         float_action.triggered.connect(self.toggle_floating_lyrics)
         view_menu.addAction(float_action)
         
-        view_menu.addSeparator()
-        
-        font_menu = view_menu.addMenu("Lyrics Font Size")
-        for size in ["18", "20", "22", "24", "28", "32", "36"]:
-            size_action = QAction(f"{size} pt", font_menu)
-            size_action.triggered.connect(lambda checked, s=size: self.change_font_size(int(s)))
-            font_menu.addAction(size_action)
         
         help_menu = menubar.addMenu("Help")
         
@@ -244,6 +239,35 @@ class MainWindow(QMainWindow):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
             QSplitter::handle {{ background-color: {border}; }}
             QScrollArea {{ border: none; background: transparent; }}
+            
+            /* About Page styles */
+            QLabel#aboutLogo {{ }}
+            QLabel#aboutName {{ color: {text}; }}
+            QLabel#aboutMotto {{ color: {text_secondary}; }}
+            QLabel#aboutVersion {{ color: {text_secondary}; }}
+            QLabel#aboutSeparator {{ background-color: {border}; }}
+            QPushButton#aboutGitHub {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
+            QPushButton#aboutGitHub:hover {{ opacity: 0.7; }}
+            QLabel#aboutContribute {{ color: {text_secondary}; }}
+            QPushButton#aboutAuthorsBtn {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
+            QPushButton#aboutAuthorsBtn:hover {{ opacity: 0.7; }}
+            QPushButton#aboutLicenseBtn {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
+            QPushButton#aboutLicenseBtn:hover {{ opacity: 0.7; }}
+            QPushButton#aboutCreditsBtn {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
+            QPushButton#aboutCreditsBtn:hover {{ opacity: 0.7; }}
+            QScrollArea#aboutScroll {{ background-color: {bg}; border: none; }}
+            QWidget#aboutContent {{ background-color: {bg}; }}
+            QLabel#aboutTitle {{ color: {text}; }}
+            QLabel#aboutAuthorText {{ color: {text}; }}
+            QLabel#aboutSectionTitle {{ color: {text}; }}
+            QLabel#aboutLink {{ color: {accent}; background: transparent; }}
+            QLabel#aboutLink:hover {{ opacity: 0.7; }}
+            QLabel#aboutLicenseText {{ color: {text}; }}
+            QPushButton#aboutBackBtn {{ 
+                background-color: transparent; 
+                border: none; 
+                padding: 0px;
+            }}
         """)
         
         self.dashboard.cover_label.setStyleSheet(f"background-color: {surface2}; border-radius: 4px; color: {text_secondary}; font-size: 11px;")
@@ -482,7 +506,6 @@ class MainWindow(QMainWindow):
         
         self.dashboard.title_label.setText(title or file_name)
         self.dashboard.artist_label.setText(artist or "")
-        self.header.set_track_info(f"{artist} - {title}" if artist else file_name)
         self.setWindowTitle(f"Nyimbo - {file_name}")
         
         dm, ds = divmod(int(self.audio.duration), 60)
@@ -594,7 +617,6 @@ class MainWindow(QMainWindow):
         pos = self.audio.get_position(); pos_ms = pos * 1000
         m, s = divmod(int(pos), 60); dm, ds = divmod(int(self.audio.duration), 60)
         self.dashboard.current_time.setText(f"{m:02d}:{s:02d}")
-        self.header.set_time(f"{m:02d}:{s:02d} / {dm:02d}:{ds:02d}")
         if self.audio.duration > 0:
             self.dashboard.progress_slider.blockSignals(True)
             self.dashboard.progress_slider.setValue(int((pos / self.audio.duration) * 1000))
@@ -651,7 +673,7 @@ class MainWindow(QMainWindow):
         if not self.isActiveWindow():
             super().keyPressEvent(event)
             return
-    
+
         if event.key() == Qt.Key.Key_Space:
             self.toggle_playback()
         elif event.key() == Qt.Key.Key_Left:
@@ -662,6 +684,18 @@ class MainWindow(QMainWindow):
             self.header.volume_slider.setValue(min(100, self.header.volume_slider.value() + 5))
         elif event.key() == Qt.Key.Key_Down:
             self.header.volume_slider.setValue(max(0, self.header.volume_slider.value() - 5))
+        elif event.key() == Qt.Key.Key_P:
+            self.prev_song()
+        elif event.key() == Qt.Key.Key_N:
+            self.next_song()
+        elif event.key() == Qt.Key.Key_Plus or event.key() == Qt.Key.Key_Equal:
+            if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+                current_font = self.dashboard.current_lyric.font().pointSize()
+                self.change_font_size(min(48, current_font + 2))
+        elif event.key() == Qt.Key.Key_Minus:
+            if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+                current_font = self.dashboard.current_lyric.font().pointSize()
+                self.change_font_size(max(12, current_font - 2))
         else:
             super().keyPressEvent(event)
     
