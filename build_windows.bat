@@ -17,7 +17,7 @@ for %%f in (*.spec) do del /q "%%f"
 
 echo [2/5] Installing build dependencies...
 pip install --upgrade pip
-pip install pyinstaller PyQt6 pygame mutagen
+pip install pyinstaller PyQt6 pygame mutagen opencv-python numpy moviepy
 
 echo [3/5] Building executable...
 pyinstaller ^
@@ -26,6 +26,7 @@ pyinstaller ^
     --onefile ^
     --add-data="assets;assets" ^
     --add-data="version.txt;." ^
+    --add-data="LICENSE;." ^
     --hidden-import=PyQt6 ^
     --hidden-import=PyQt6.QtCore ^
     --hidden-import=PyQt6.QtGui ^
@@ -36,8 +37,13 @@ pyinstaller ^
     --hidden-import=mutagen.flac ^
     --hidden-import=mutagen.mp4 ^
     --hidden-import=pygame ^
-    --icon="assets/icons/logo.png" ^
+    --hidden-import=cv2 ^
+    --hidden-import=numpy ^
+    --hidden-import=moviepy ^
+    --hidden-import=PIL ^
     --collect-all=PyQt6 ^
+    --collect-all=moviepy ^
+    --icon="assets/icons/logo.png" ^
     main.py
 
 if %ERRORLEVEL% NEQ 0 (
@@ -56,6 +62,7 @@ mkdir "%PACKAGE_DIR%\assets\icons" 2>nul
 copy /Y "dist\%APP_NAME%.exe" "%PACKAGE_DIR%\"
 xcopy /E /I /Y "assets\icons" "%PACKAGE_DIR%\assets\icons"
 copy /Y "version.txt" "%PACKAGE_DIR%\"
+copy /Y "LICENSE" "%PACKAGE_DIR%\" 2>nul
 
 echo [5/5] Creating archive...
 powershell Compress-Archive -Path "%PACKAGE_DIR%" -DestinationPath "%BUILD_DIR%\%APP_NAME%-%VERSION%-windows-portable.zip" -Force
