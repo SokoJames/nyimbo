@@ -46,8 +46,6 @@ class VideoRecorder:
             buffer.setsize(image.height() * image.bytesPerLine())
             arr = np.array(buffer).reshape((height, image.bytesPerLine() // 4, 4))
             
-            # QImage 32-bit = BGRA in memory
-            # Take first 3 channels (B,G,R) for OpenCV BGR format
             frame = arr[:, :, :3].copy()
             
             self.frames.append(frame)
@@ -69,22 +67,30 @@ class VideoRecorder:
     
     def export_video(self, output_path, audio_path=None, fps=30):
         try:
-            import cv2
+            from moviepy import ImageSequenceClip, AudioFileClip
             
             if not self.frames:
                 return None
             
-            height, width = self.frames[0].shape[:2]
+            # Convert BGR to RGB for moviepy
+            frames_rgb = [frame[:, :, ::-1] for frame in self.frames]
             
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            clip = ImageSequenceClip(frames_rgb, fps=fps)
             
-            for frame in self.frames:
-                out.write(frame)
+            if audio_path and os.path.exists(audio_path):
+                audio_clip = AudioFileClip(audio_path)
+                # Trim audio to match video duration
+                video_duration = len(self.frames) / fps
+                if audio_clip.duration > video_duration:
+                    audio_clip = audio_clip.subclipped(0, video_duration)
+                clip = clip.with_audio(audio_clip)
             
-            out.release()
+            clip.write_videofile(output_path, codec='libx264', audio_codec='aac', logger=None)
             return output_path
             
+        except ImportError:
+            print("MoviePy not installed. Install: pip install moviepy")
+            return None
         except Exception as e:
             print(f"Export error: {e}")
             return None
