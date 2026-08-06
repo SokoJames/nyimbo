@@ -1,11 +1,52 @@
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
-    QLineEdit, QTextEdit, QGridLayout, QMessageBox
+    QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QIcon, QPixmap
+from PyQt6.QtGui import QFont, QPixmap, QMouseEvent
 from core.utils import resource_path
+
+
+class ClickableSlider(QSlider):
+    """Slider that jumps to clicked position and supports dragging."""
+    
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            
+            handle_rect = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider, opt,
+                QStyle.SubControl.SC_SliderHandle, self
+            )
+            
+            # If click is on the handle, let normal drag behavior work
+            if handle_rect.contains(event.position().toPoint()):
+                super().mousePressEvent(event)
+                return
+            
+            # Click is on the groove - jump to that position
+            groove_rect = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider, opt,
+                QStyle.SubControl.SC_SliderGroove, self
+            )
+            
+            if self.orientation() == Qt.Orientation.Horizontal:
+                pos = event.position().toPoint().x()
+                slider_length = groove_rect.width()
+                slider_min = groove_rect.x()
+                
+                if slider_length > 0:
+                    value = self.minimum() + ((pos - slider_min) / slider_length) * (self.maximum() - self.minimum())
+                    self.setValue(int(value))
+                    self.sliderMoved.emit(int(value))
+                    self.sliderReleased.emit()
+            
+            event.accept()
+            return
+        
+        super().mousePressEvent(event)
 
 
 class DashboardPanel:
@@ -81,7 +122,7 @@ class DashboardPanel:
         self.current_time.setFont(QFont("Segoe UI", 9))
         self.current_time.setFixedWidth(42)
         
-        self.progress_slider = QSlider(Qt.Orientation.Horizontal)
+        self.progress_slider = ClickableSlider(Qt.Orientation.Horizontal)
         self.progress_slider.setRange(0, 1000)
         self.progress_slider.sliderPressed.connect(self.parent.on_slider_pressed)
         self.progress_slider.sliderMoved.connect(self.parent.on_slider_moved)

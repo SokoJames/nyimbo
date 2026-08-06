@@ -23,6 +23,7 @@ from ui.dashboard_panel import DashboardPanel
 from ui.about_dialog import AboutPage
 from ui.metadata_prompt import MetadataPrompt
 from ui.floating_lyrics import FloatingLyrics
+from core.video_recorder import VideoRecorder
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +55,8 @@ class MainWindow(QMainWindow):
         
         self.setAcceptDrops(True)
         self.apply_theme()
+
+        self.video_recorder = VideoRecorder(self)
     
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")

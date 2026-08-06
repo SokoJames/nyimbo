@@ -29,6 +29,7 @@ pyinstaller --clean --onefile \
     --name ${APP_NAME} \
     --add-data "assets:assets" \
     --add-data "version.txt:." \
+    --add-data "LICENSE:." \
     --hidden-import PyQt6.QtCore \
     --hidden-import PyQt6.QtGui \
     --hidden-import PyQt6.QtWidgets \
@@ -101,9 +102,10 @@ chmod 755 "${PACKAGE}/DEBIAN/postinst"
 # Copy executable
 cp dist/${APP_NAME} "${PACKAGE}${APP_DIR}/"
 
-# Copy assets
+# Copy assets and files
 cp -r assets "${PACKAGE}${APP_DIR}/"
 cp version.txt "${PACKAGE}${APP_DIR}/"
+cp LICENSE "${PACKAGE}${APP_DIR}/" 2>/dev/null || true
 
 # Copy icons
 cp assets/icons/logo.png "${PACKAGE}/usr/share/icons/hicolor/256x256/apps/${APP_NAME}.png"

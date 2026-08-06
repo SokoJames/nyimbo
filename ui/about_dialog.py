@@ -5,6 +5,9 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap, QDesktopServices, QIcon
 from PyQt6.QtCore import QUrl
 from core.utils import resource_path
+from ui.authors_page import AuthorsPage
+from ui.license_page import LicensePage
+from ui.credits_page import CreditsPage
 import os
 
 
@@ -131,15 +134,6 @@ class AboutPage(QWidget):
         self.style().unpolish(self)
         self.style().polish(self)
     
-    def _get_accent_color(self):
-        """Get accent color from theme"""
-        if self.parent and hasattr(self.parent, 'dark_mode'):
-            from config.themes import get_theme
-            theme_name = "Dark" if self.parent.dark_mode else "Light"
-            theme = get_theme(theme_name)
-            return theme.get("accent", "#4CAF50")
-        return "#4CAF50"
-    
     def _create_page(self, title, content_widget):
         """Create a page with back button and content"""
         # Clear main layout
@@ -160,135 +154,27 @@ class AboutPage(QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         
-        content = QWidget()
-        content.setObjectName("aboutContent")
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(40, 10, 40, 20)
-        content_layout.setSpacing(15)
-        content_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
-        content_layout.addStretch()
-        
-        # Title
-        title_label = QLabel(title)
-        title_label.setObjectName("aboutTitle")
-        title_label.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        content_layout.addWidget(title_label)
-        
-        # Add the content
-        content_layout.addWidget(content_widget)
-        
-        content_layout.addStretch()
-        
-        scroll.setWidget(content)
+        # Set the content widget directly
+        scroll.setWidget(content_widget)
         self.main_layout.addWidget(scroll)
         
         # Apply theme
         self.apply_theme()
     
-    def _create_link_label(self, text, url):
-        """Create a clickable link label with theme color"""
-        accent = self._get_accent_color()
-        link = QLabel()
-        link.setObjectName("aboutLink")
-        link.setTextFormat(Qt.TextFormat.RichText)
-        link.setText(
-            f'<a href="{url}" style="color: {accent}; text-decoration: none; font-weight: normal;">{text}</a>'
-        )
-        link.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        link.setOpenExternalLinks(True)
-        link.setCursor(Qt.CursorShape.PointingHandCursor)
-        link.setStyleSheet(f"background: transparent; color: {accent};")
-        return link
-    
     def _show_authors(self):
         """Display authors page"""
-        # Create authors content
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setSpacing(10)
-        content_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
-        author_label = QLabel("Nyimbo - Created by Soko James")
-        author_label.setObjectName("aboutAuthorText")
-        author_label.setFont(QFont("Segoe UI", 12))
-        author_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        content_layout.addWidget(author_label)
-        
-        # Clickable GitHub link
-        github_link = self._create_link_label("GitHub: @sokojames", "https://github.com/sokojames")
-        content_layout.addWidget(github_link)
-        
-        self._create_page("Authors", content)
+        authors_page = AuthorsPage(self)
+        self._create_page("Authors", authors_page)
     
     def _show_license(self):
         """Display license page"""
-        # Create license content
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setSpacing(10)
-        
-        license_text = self._get_license_text()
-        text_label = QLabel(license_text)
-        text_label.setObjectName("aboutLicenseText")
-        text_label.setFont(QFont("Courier New", 10))
-        text_label.setWordWrap(True)
-        text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        content_layout.addWidget(text_label)
-        
-        self._create_page("License", content)
+        license_page = LicensePage(self)
+        self._create_page("License", license_page)
     
     def _show_credits(self):
         """Display credits page"""
-        # Create credits content
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setSpacing(10)
-        content_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
-        # Built with section
-        built_label = QLabel("Built with:")
-        built_label.setObjectName("aboutSectionTitle")
-        built_label.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-        built_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        content_layout.addWidget(built_label)
-        
-        techs = [
-            ("PyQt6", "https://www.riverbankcomputing.com/software/pyqt/"),
-            ("Pygame", "https://www.pygame.org/"),
-            ("Mutagen", "https://mutagen.readthedocs.io/")
-        ]
-        
-        for name, url in techs:
-            link = self._create_link_label(name, url)
-            content_layout.addWidget(link)
-        
-        content_layout.addSpacing(10)
-        
-        # Icons section
-        icons_label = QLabel("Icons:")
-        icons_label.setObjectName("aboutSectionTitle")
-        icons_label.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-        icons_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        content_layout.addWidget(icons_label)
-        
-        icons_link = self._create_link_label("Open Icon Library", "https://sourceforge.net/projects/openiconlibrary/")
-        content_layout.addWidget(icons_link)
-        
-        content_layout.addSpacing(10)
-        
-        # Lyrics section
-        lyrics_label = QLabel("Lyrics:")
-        lyrics_label.setObjectName("aboutSectionTitle")
-        lyrics_label.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-        lyrics_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        content_layout.addWidget(lyrics_label)
-        
-        lyrics_link = self._create_link_label("LRCLIB", "https://lrclib.net/")
-        content_layout.addWidget(lyrics_link)
-        
-        self._create_page("Credits", content)
+        credits_page = CreditsPage(self)
+        self._create_page("Credits", credits_page)
     
     def _create_back_button(self):
         """Create a standardized back button without hover effect"""
@@ -329,23 +215,3 @@ class AboutPage(QWidget):
                     sub_layout = item.layout()
                     if sub_layout is not None:
                         self._clear_layout(sub_layout)
-    
-    def _get_license_text(self):
-        """Read LICENSE file from project root"""
-        possible_paths = [
-            resource_path("LICENSE"),
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "LICENSE"),
-            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "LICENSE"),
-            "LICENSE",
-            "LICENSE.txt",
-        ]
-        
-        for path in possible_paths:
-            try:
-                if os.path.exists(path):
-                    with open(path, 'r', encoding='utf-8') as f:
-                        return f.read()
-            except:
-                continue
-        
-        return "ERROR: LICENSE file not found in the project directory."
