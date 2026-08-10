@@ -31,6 +31,13 @@ class AudioEngine:
         self._busy = False        # True while the callback is actively producing audio (see is_busy())
         self._lock = threading.Lock()
         self._stream = None
+        # Measured from inside the audio callback itself (see _callback) -
+        # the real gap, in seconds, between a sample being queued and it
+        # actually reaching the speaker. This is far more reliable than the
+        # stream's static declared `.latency`, which on several backends
+        # (Windows/WASAPI, Bluetooth) just reflects the requested buffer
+        # size rather than the true end-to-end delay.
+        self._measured_latency = 0.0
 
     # -- loading -------------------------------------------------------
 
@@ -54,6 +61,7 @@ class AudioEngine:
                 channels=channels,
                 dtype='float32',
                 blocksize=1024,
+                latency='low',
                 callback=self._callback,
             )
             new_stream.start()
@@ -84,6 +92,7 @@ class AudioEngine:
             channels=self._channels,
             dtype='float32',
             blocksize=1024,
+            latency='low',
             callback=self._callback,
         )
         self._stream.start()
@@ -114,6 +123,20 @@ class AudioEngine:
                 self._busy = False
             else:
                 self._frame_pos = end
+
+            # PortAudio's own timing info: outputBufferDacTime is when this
+            # buffer's first sample will actually hit the speaker;
+            # currentTime is "now" in that same clock domain. Their
+            # difference is the true, live output delay - measured fresh on
+            # every callback (roughly every ~20ms), so it tracks reality
+            # even when the OS/driver's actual buffering doesn't match
+            # whatever was nominally requested when the stream was opened.
+            try:
+                measured = time_info.outputBufferDacTime - time_info.currentTime
+                if measured >= 0:
+                    self._measured_latency = measured
+            except Exception:
+                pass
 
         try:
             processed = self.equalizer.process(chunk)
@@ -164,8 +187,26 @@ class AudioEngine:
         self.started = True
 
     def get_position(self) -> float:
+        """Playback position in seconds, adjusted for output device latency.
+
+        _frame_pos tracks how many frames have been handed to the output
+        stream's callback - not how many have actually reached the speaker
+        yet. There's real buffering delay between the two (the device's
+        reported `latency`), so without compensating for it, this reports a
+        position that's further along than what's actually audible right
+        now. Since the video syncs its clock to this value, that made the
+        picture run ahead of the sound - i.e. the sound was perceptibly
+        "behind" the video, even though internally everything looked fine.
+        """
         with self._lock:
-            return self._frame_pos / self._samplerate if self._samplerate else 0.0
+            pos = self._frame_pos / self._samplerate if self._samplerate else 0.0
+        latency = 0.0
+        if self._stream is not None:
+            try:
+                latency = float(self._stream.latency or 0.0)
+            except Exception:
+                latency = 0.0
+        return max(0.0, pos - latency)
 
     def is_busy(self) -> bool:
         """True while audio is actively being produced for the loaded track.

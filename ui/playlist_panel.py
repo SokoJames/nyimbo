@@ -14,7 +14,8 @@ from mutagen.mp4 import MP4
 
 
 class PlaylistPanel:
-    AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma')
+    AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma', '.mp4', '.avi', '.mkv', '.mov', '.webm')
+    VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mkv', '.mov', '.webm', '.flv', '.wmv')
     IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp')
     COVER_NAMES = ('cover', 'folder', 'album', 'front')
 
@@ -24,6 +25,7 @@ class PlaylistPanel:
     ALBUM_ROLE = Qt.ItemDataRole.UserRole + 2
     ALBUM_REF_ROLE = Qt.ItemDataRole.UserRole + 3
     TITLE_ROLE = Qt.ItemDataRole.UserRole + 4
+    IS_VIDEO_ROLE = Qt.ItemDataRole.UserRole + 5
 
     def __init__(self, parent):
         self.parent = parent
@@ -84,6 +86,10 @@ class PlaylistPanel:
 
     def _get_album_name_from_metadata(self, file_path):
         """Extract album name from audio file metadata."""
+        # Skip for video files
+        if file_path.lower().endswith(self.VIDEO_EXTENSIONS):
+            return None
+            
         try:
             audio = MutagenFile(file_path)
             if audio is None:
@@ -92,11 +98,9 @@ class PlaylistPanel:
             # MP3 files
             if file_path.lower().endswith('.mp3'):
                 if audio.tags:
-                    # Try ID3v2 album tag
                     for tag in audio.tags.values():
                         if tag.FrameID == 'TALB':
                             return str(tag)
-                    # Try ID3v1
                     if hasattr(audio, 'tags') and audio.tags:
                         return str(audio.tags.get('TALB', audio.tags.get('album', '')))
             
@@ -114,7 +118,7 @@ class PlaylistPanel:
                     if album:
                         return str(album)
             
-            # OGG/OGG Vorbis
+            # OGG files
             elif file_path.lower().endswith('.ogg'):
                 if audio.tags:
                     album = audio.tags.get('album', audio.tags.get('ALBUM', None))
@@ -135,12 +139,15 @@ class PlaylistPanel:
 
     def _get_cover_from_metadata(self, file_path):
         """Extract cover art from audio file metadata."""
+        # Skip for video files
+        if file_path.lower().endswith(self.VIDEO_EXTENSIONS):
+            return None
+            
         try:
             audio = MutagenFile(file_path)
             if audio is None:
                 return None
             
-            # MP3 files
             if file_path.lower().endswith('.mp3'):
                 if isinstance(audio, ID3) or (hasattr(audio, 'tags') and audio.tags):
                     tags = audio.tags if hasattr(audio, 'tags') else audio
@@ -148,19 +155,16 @@ class PlaylistPanel:
                         if tag.FrameID == 'APIC':
                             return tag.data
             
-            # FLAC files
             elif file_path.lower().endswith('.flac'):
                 if audio.pictures:
                     return audio.pictures[0].data
             
-            # M4A/MP4 files
             elif file_path.lower().endswith(('.m4a', '.mp4')):
                 if hasattr(audio, 'tags') and audio.tags:
                     covr = audio.tags.get('covr', [])
                     if covr:
                         return bytes(covr[0])
             
-            # OGG files
             elif file_path.lower().endswith('.ogg'):
                 if hasattr(audio, 'tags') and audio.tags:
                     metadata_block = audio.tags.get('metadata_block_picture', [])
@@ -168,14 +172,13 @@ class PlaylistPanel:
                         import base64
                         try:
                             data = base64.b64decode(metadata_block[0])
-                            # Parse FLAC-style picture block
                             import struct
-                            pos = 4  # Skip picture type
+                            pos = 4
                             mime_len = struct.unpack('>I', data[pos:pos+4])[0]
                             pos += 4 + mime_len
                             desc_len = struct.unpack('>I', data[pos:pos+4])[0]
                             pos += 4 + desc_len
-                            pos += 16  # Skip width, height, color depth, colors used
+                            pos += 16
                             pic_len = struct.unpack('>I', data[pos:pos+4])[0]
                             pos += 4
                             return data[pos:pos+pic_len]
@@ -188,24 +191,38 @@ class PlaylistPanel:
 
     def _get_display_title(self, file_path):
         """Extract title from metadata if available, else from filename."""
+        ext = os.path.splitext(file_path)[1].lower()
+        
+        # For video files, use filename with special cleaning
+        if ext in self.VIDEO_EXTENSIONS:
+            name_without_ext = os.path.splitext(os.path.basename(file_path))[0]
+            # Remove common patterns from video filenames
+            cleaned = re.sub(r'^\d+[\.\s\-_]+', '', name_without_ext).strip()
+            cleaned = re.sub(r'\s*\(Official.*?\)', '', cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r'\s*\[.*?\]', '', cleaned).strip()
+            cleaned = re.sub(r'\s*-\s*\w+VEVO.*$', '', cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r'\s*\(\d+p.*?\)', '', cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r'\s*\(h\d+.*?\)', '', cleaned, flags=re.IGNORECASE).strip()
+            return cleaned if cleaned else name_without_ext
+        
+        # For audio files, try metadata first
         try:
             audio = MutagenFile(file_path)
             if audio and audio.tags:
-                # Try different tag formats
                 title = None
                 
-                if file_path.lower().endswith('.mp3'):
+                if ext == '.mp3':
                     for tag in audio.tags.values():
                         if tag.FrameID == 'TIT2':
                             title = str(tag)
                             break
-                elif file_path.lower().endswith('.flac'):
+                elif ext == '.flac':
                     t = audio.tags.get('title', audio.tags.get('TITLE', None))
                     if t:
                         title = str(t[0]) if isinstance(t, list) else str(t)
-                elif file_path.lower().endswith(('.m4a', '.mp4')):
+                elif ext in ('.m4a', '.mp4'):
                     title = str(audio.tags.get('\xa9nam', [None])[0])
-                elif file_path.lower().endswith('.ogg'):
+                elif ext == '.ogg':
                     t = audio.tags.get('title', audio.tags.get('TITLE', None))
                     if t:
                         title = str(t[0]) if isinstance(t, list) else str(t)
@@ -220,6 +237,10 @@ class PlaylistPanel:
         name_without_ext = os.path.splitext(filename)[0]
         cleaned = re.sub(r'^\d+[\.\s\-_]+', '', name_without_ext).strip()
         return cleaned if cleaned else name_without_ext
+
+    def _is_video_file(self, file_path):
+        """Check if file is a video file."""
+        return file_path.lower().endswith(self.VIDEO_EXTENSIONS)
 
     # ---------- keyboard ----------
 
@@ -279,8 +300,8 @@ class PlaylistPanel:
             self.add_album(folder)
         else:
             file_paths, _ = QFileDialog.getOpenFileNames(
-                self.parent, "Open Audio Files", "",
-                "Audio Files (*.mp3 *.wav *.ogg *.flac *.m4a);;All Files (*)"
+                self.parent, "Open Media Files", "",
+                "Media Files (*.mp3 *.wav *.ogg *.flac *.m4a *.mp4 *.avi *.mkv *.mov *.webm);;Audio Files (*.mp3 *.wav *.ogg *.flac *.m4a);;Video Files (*.mp4 *.avi *.mkv *.mov *.webm);;All Files (*)"
             )
             for fp in file_paths:
                 self.add_item(fp)
@@ -288,13 +309,25 @@ class PlaylistPanel:
                 self.parent.load_audio(file_paths[0])
 
     def add_item(self, file_path):
-        """Add a standalone song at the top level."""
+        """Add a standalone song or video at the top level."""
         display_title = self._get_display_title(file_path)
+        is_video = self._is_video_file(file_path)
+        
+        # Add video indicator to title
+        if is_video:
+            display_title = f"🎬 {display_title}"
+            
         num = self._count_singles() + 1
         item = QListWidgetItem(f"{num}. {display_title}")
         item.setData(self.TYPE_ROLE, 'single')
         item.setData(self.PATH_ROLE, file_path)
         item.setData(self.TITLE_ROLE, display_title)
+        item.setData(self.IS_VIDEO_ROLE, is_video)
+        
+        # Set video icon if available
+        if is_video:
+            item.setIcon(QIcon(resource_path("assets/icons/video.png")))
+        
         self.list_widget.addItem(item)
         self.parent.on_playlist_changed()
 
@@ -322,15 +355,17 @@ class PlaylistPanel:
         cover_data = None
         
         if not cover_path:
-            # Try to get cover from first song's metadata
-            cover_data = self._get_cover_from_metadata(audio_files[0])
-            if cover_data:
-                # Save temporary cover file
-                import tempfile
-                temp_cover = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
-                temp_cover.write(cover_data)
-                temp_cover.close()
-                cover_path = temp_cover.name
+            # Try to get cover from first non-video song's metadata
+            for song in audio_files:
+                if not self._is_video_file(song):
+                    cover_data = self._get_cover_from_metadata(song)
+                    if cover_data:
+                        import tempfile
+                        temp_cover = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
+                        temp_cover.write(cover_data)
+                        temp_cover.close()
+                        cover_path = temp_cover.name
+                        break
 
         album = {
             'name': album_name,
@@ -419,11 +454,21 @@ class PlaylistPanel:
 
         for i, song_path in enumerate(album['songs']):
             display_title = self._get_display_title(song_path)
+            is_video = self._is_video_file(song_path)
+            
+            if is_video:
+                display_title = f"🎬 {display_title}"
+                
             song_item = QListWidgetItem("      " + display_title)
             song_item.setData(self.TYPE_ROLE, 'song')
             song_item.setData(self.PATH_ROLE, song_path)
             song_item.setData(self.ALBUM_REF_ROLE, album)
             song_item.setData(self.TITLE_ROLE, display_title)
+            song_item.setData(self.IS_VIDEO_ROLE, is_video)
+            
+            if is_video:
+                song_item.setIcon(QIcon(resource_path("assets/icons/video.png")))
+                
             self.list_widget.insertItem(row + 1 + i, song_item)
 
         album['expanded'] = True
@@ -456,7 +501,7 @@ class PlaylistPanel:
                 return it
         return None
 
-    # ---------- rename (simplified - no editing) ----------
+    # ---------- rename ----------
 
     def _rename_album(self, item):
         """Album renaming is disabled - names come from metadata or folder name."""
