@@ -1,81 +1,185 @@
-import time
-import pygame
+"""Audio playback engine.
+
+Decodes the whole track to PCM once (via miniaudio - pure-pip, no ffmpeg
+required, handles mp3/flac/wav/ogg/m4a) and streams it out through
+sounddevice. Streaming from an in-memory numpy array (rather than pygame's
+file-backed mixer) means nothing keeps an OS file handle open on the track
+while it plays, and it gives us access to raw samples so the Equalizer can
+filter them in real time before they reach the speakers.
+"""
+import threading
+import numpy as np
+import sounddevice as sd
+import miniaudio
+
+from core.equalizer import Equalizer
+
 
 class AudioEngine:
     def __init__(self):
-        pygame.mixer.init()
         self.file_path = None
         self.duration = 0.0
-        self.is_playing = False
-        self.start_time = 0.0
-        self.pause_position = 0.0
+        self.is_playing = False   # app-level intent: True from play()/resume() until pause()/stop()
+        self.started = False      # True once play() has run for the currently loaded file
         self.volume = 0.8
+        self.equalizer = Equalizer()
+
+        self._samples = None      # float32 np.ndarray, shape (frames, channels)
+        self._samplerate = 44100
+        self._channels = 2
+        self._frame_pos = 0
+        self._busy = False        # True while the callback is actively producing audio (see is_busy())
+        self._lock = threading.Lock()
+        self._stream = None
+
+    # -- loading -------------------------------------------------------
 
     def load(self, file_path: str) -> bool:
+        # Decode and open the new stream fully before touching any existing
+        # state, so a failure here (bad file, device error, etc.) leaves
+        # whatever was previously loaded and playing completely untouched.
         try:
-            pygame.mixer.music.load(file_path)
-            try:
-                from mutagen import File as MutagenFile
-                audio = MutagenFile(file_path)
-                if audio and hasattr(audio, 'info') and hasattr(audio.info, 'length'):
-                    self.duration = audio.info.length
-                else:
-                    self.duration = 0
-            except:
-                try:
-                    sound = pygame.mixer.Sound(file_path)
-                    self.duration = sound.get_length()
-                except:
-                    self.duration = 0
-            self.file_path = file_path
-            self.stop()
-            return True
-        except:
+            decoded = miniaudio.decode_file(
+                file_path,
+                output_format=miniaudio.SampleFormat.FLOAT32,
+                nchannels=2,
+            )
+            samples = np.frombuffer(decoded.samples, dtype=np.float32)
+            channels = decoded.nchannels or 2
+            samples = samples.reshape(-1, channels).copy()
+            samplerate = decoded.sample_rate
+
+            new_stream = sd.OutputStream(
+                samplerate=samplerate,
+                channels=channels,
+                dtype='float32',
+                blocksize=1024,
+                callback=self._callback,
+            )
+            new_stream.start()
+        except Exception as e:
+            print(f"Error loading audio file '{file_path}': {e}")
             return False
 
+        # From here on nothing can fail, so it's safe to commit the new state.
+        self._teardown_stream()
+        with self._lock:
+            self._samples = samples
+            self._samplerate = samplerate
+            self._channels = channels
+            self._frame_pos = 0
+            self._busy = False
+        self._stream = new_stream
+
+        self.duration = len(samples) / samplerate if samplerate else 0.0
+        self.equalizer.design(samplerate, channels)
+        self.file_path = file_path
+        self.started = False
+        self.is_playing = False
+        return True
+
+    def _open_stream(self):
+        self._stream = sd.OutputStream(
+            samplerate=self._samplerate,
+            channels=self._channels,
+            dtype='float32',
+            blocksize=1024,
+            callback=self._callback,
+        )
+        self._stream.start()
+
+    def _teardown_stream(self):
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+    def _callback(self, outdata, frames, time_info, status):
+        with self._lock:
+            if not self.is_playing or self._samples is None:
+                outdata.fill(0)
+                return
+
+            start = self._frame_pos
+            end = start + frames
+            chunk = self._samples[start:end]
+
+            if len(chunk) < frames:
+                pad = np.zeros((frames - len(chunk), self._channels), dtype=np.float32)
+                chunk = np.concatenate([chunk, pad], axis=0) if len(chunk) else pad
+                self._frame_pos = len(self._samples)
+                self._busy = False
+            else:
+                self._frame_pos = end
+
+        try:
+            processed = self.equalizer.process(chunk)
+        except Exception:
+            processed = chunk
+
+        outdata[:] = np.clip(processed * self.volume, -1.0, 1.0)
+
+    # -- transport -------------------------------------------------------
+
     def play(self):
-        if self.file_path:
-            pygame.mixer.music.play()
-            self.is_playing = True
-            self.start_time = time.time()
-            self.pause_position = 0.0
+        if not self.file_path:
+            return
+        with self._lock:
+            if self._samples is not None and self._frame_pos >= len(self._samples):
+                self._frame_pos = 0
+                self.equalizer.reset_state()
+            self._busy = True
+        self.is_playing = True
+        self.started = True
 
     def pause(self):
         if self.is_playing:
-            self.pause_position += time.time() - self.start_time
-            pygame.mixer.music.pause()
             self.is_playing = False
 
     def resume(self):
-        if not self.is_playing and self.file_path:
-            pygame.mixer.music.unpause()
+        if not self.is_playing and self.file_path and self.started:
+            with self._lock:
+                self._busy = self._frame_pos < len(self._samples) if self._samples is not None else False
             self.is_playing = True
-            self.start_time = time.time()
 
     def stop(self):
-        pygame.mixer.music.stop()
+        with self._lock:
+            self._frame_pos = 0
+            self._busy = False
         self.is_playing = False
-        self.pause_position = 0.0
+        self.equalizer.reset_state()
 
     def seek(self, position: float):
-        if self.file_path:
-            position = max(0.0, min(position, self.duration))
-            pygame.mixer.music.stop()
-            pygame.mixer.music.play(start=position)
-            self.start_time = time.time()
-            self.pause_position = position
-            self.is_playing = True
+        if self._samples is None:
+            return
+        position = max(0.0, min(position, self.duration))
+        with self._lock:
+            self._frame_pos = int(position * self._samplerate)
+            self._busy = True
+        self.equalizer.reset_state()
+        self.is_playing = True
+        self.started = True
 
     def get_position(self) -> float:
-        if self.is_playing:
-            pos = self.pause_position + (time.time() - self.start_time)
-            return min(pos, self.duration) if self.duration else pos
-        return self.pause_position
+        with self._lock:
+            return self._frame_pos / self._samplerate if self._samplerate else 0.0
 
-    def set_volume(self, vol: float):
+    def is_busy(self) -> bool:
+        """True while audio is actively being produced for the loaded track.
+        Distinct from is_playing: this flips False the moment a track finishes
+        on its own, while is_playing (app intent) is only cleared by an
+        explicit pause()/stop() - this pairing is how the UI's playback timer
+        tells "user paused" apart from "track ended naturally"."""
+        with self._lock:
+            return self._busy
+
+    def set_volume(self, vol):
         self.volume = max(0.0, min(1.0, vol))
-        pygame.mixer.music.set_volume(self.volume)
 
     def cleanup(self):
-        self.stop()
-        pygame.mixer.quit()
+        self._teardown_stream()
+        with self._lock:
+            self._samples = None

@@ -17,7 +17,7 @@ for %%f in (*.spec) do del /q "%%f"
 
 echo [2/5] Installing build dependencies...
 pip install --upgrade pip
-pip install pyinstaller PyQt6 pygame mutagen opencv-python numpy moviepy
+pip install pyinstaller PyQt6 mutagen miniaudio sounddevice numpy scipy opencv-python moviepy
 
 echo [3/5] Building executable...
 pyinstaller ^
@@ -36,13 +36,16 @@ pyinstaller ^
     --hidden-import=mutagen.id3 ^
     --hidden-import=mutagen.flac ^
     --hidden-import=mutagen.mp4 ^
-    --hidden-import=pygame ^
+    --hidden-import=miniaudio ^
+    --hidden-import=sounddevice ^
+    --hidden-import=scipy.signal ^
     --hidden-import=cv2 ^
     --hidden-import=numpy ^
     --hidden-import=moviepy ^
     --hidden-import=PIL ^
     --collect-all=PyQt6 ^
     --collect-all=moviepy ^
+    --collect-all=sounddevice ^
     --icon="assets/icons/logo.png" ^
     main.py
 

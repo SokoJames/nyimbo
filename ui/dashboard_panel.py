@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap, QMouseEvent
 from core.utils import resource_path
+from ui.lyric_animator import LyricAnimator
 
 
 class ClickableSlider(QSlider):
@@ -178,6 +179,47 @@ class DashboardPanel:
         lc_layout.addStretch()
         scroll.setWidget(content)
         layout.addWidget(scroll)
+
+        # Cross-fade the lyric labels on each line change instead of snapping;
+        # the current line also gets a small scale-in "pop" for emphasis.
+        self._prev_animator = LyricAnimator(self.prev_lyric)
+        self._current_animator = LyricAnimator(self.current_lyric, pop=True)
+        self._next_animator = LyricAnimator(self.next_lyric)
+
+    def set_current_lyric(self, text: str, animate: bool = False):
+        """
+        Sets the current lyric on the dashboard immediately, safely bypassing animations.
+        """
+        if hasattr(self, "_current_animator") and self._current_animator is not None:
+            try:
+                self._current_animator.set_text(text, animate=False)
+            except Exception:
+                pass
+
+        # Direct label backup update
+        if hasattr(self, "lyric_label") and self.lyric_label is not None:
+            self.lyric_label.setText(text)
+        elif hasattr(self, "lbl_current_lyric") and self.lbl_current_lyric is not None:
+            self.lbl_current_lyric.setText(text)
+
+    def set_prev_lyric(self, text, animate=False):
+        self._prev_animator.set_text(text, animate=animate)
+
+    def set_next_lyric(self, text, animate=False):
+        self._next_animator.set_text(text, animate=animate)
+
+    def animate_lyrics(self, current, prev, next_text):
+        """Advance to a new synced lyric line, with the transition animated."""
+        self.set_current_lyric(current, animate=True)
+        self.set_prev_lyric(prev, animate=True)
+        self.set_next_lyric(next_text, animate=True)
+
+    def set_lyric_font_size(self, size):
+        self.current_lyric.setFont(QFont("Segoe UI", size, QFont.Weight.Bold))
+        self._current_animator.set_base_font_size(size)
+
+    def get_lyric_font_size(self):
+        return self._current_animator._base_size
     
     def _setup_metadata_page(self):
         layout = QVBoxLayout(self.metadata_page)

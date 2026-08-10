@@ -102,7 +102,7 @@ class HeaderToolbar:
         self.view_lyrics_btn = QToolButton()
         self.view_lyrics_btn.setText("Lyrics")
         self.view_lyrics_btn.setIcon(QIcon(resource_path("assets/icons/view.png")))
-        self.view_lyrics_btn.clicked.connect(lambda: self.parent.content_stack.setCurrentIndex(0))
+        self.view_lyrics_btn.clicked.connect(self.parent.show_lyrics_view)
         self.toolbar.addWidget(self.view_lyrics_btn)
         
         # View Info
@@ -111,6 +111,14 @@ class HeaderToolbar:
         self.view_info_btn.setIcon(QIcon(resource_path("assets/icons/configurations.png")))
         self.view_info_btn.clicked.connect(lambda: self.parent.show_metadata_panel())
         self.toolbar.addWidget(self.view_info_btn)
+
+        # Equalizer
+        self.equalizer_btn = QToolButton()
+        self.equalizer_btn.setText("EQ")
+        self.equalizer_btn.setIcon(QIcon(resource_path("assets/icons/view-media-playlist.png")))
+        self.equalizer_btn.setToolTip("Equalizer")
+        self.equalizer_btn.clicked.connect(lambda: self.parent.show_equalizer_panel())
+        self.toolbar.addWidget(self.equalizer_btn)
 
         # Record Video
         self.record_btn = QToolButton()

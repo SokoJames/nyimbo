@@ -24,7 +24,8 @@ class CreditsPage(QWidget):
         
         techs = [
             ("PyQt6", "https://www.riverbankcomputing.com/software/pyqt/"),
-            ("Pygame", "https://www.pygame.org/"),
+            ("miniaudio", "https://github.com/irmen/pyminiaudio"),
+            ("sounddevice", "https://python-sounddevice.readthedocs.io/"),
             ("Mutagen", "https://mutagen.readthedocs.io/")
         ]
         

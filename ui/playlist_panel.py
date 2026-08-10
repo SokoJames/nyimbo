@@ -121,6 +121,7 @@ class PlaylistPanel:
             if '. ' in text:
                 text = text.split('. ', 1)[1]
             current_item.setText(f"{i + 1}. {text}")
+        self.parent.on_playlist_changed()
     
     def add_item(self, file_path):
         file_name = os.path.basename(file_path)
@@ -128,6 +129,7 @@ class PlaylistPanel:
         item = QListWidgetItem(f"{num}. {file_name}")
         item.setData(Qt.ItemDataRole.UserRole, file_path)
         self.list_widget.addItem(item)
+        self.parent.on_playlist_changed()
     
     def get_frame(self):
         return self.frame

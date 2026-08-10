@@ -21,7 +21,7 @@ rm -rf build dist *.spec
 echo ""
 echo "[1/3] Installing build dependencies..."
 pip install --upgrade pip
-pip install pyinstaller PyQt6 pygame mutagen
+pip install pyinstaller PyQt6 mutagen miniaudio sounddevice numpy scipy
 
 echo ""
 echo "[2/3] Building executable with PyInstaller..."
@@ -38,7 +38,10 @@ pyinstaller --clean --onefile \
     --hidden-import mutagen.id3 \
     --hidden-import mutagen.flac \
     --hidden-import mutagen.mp4 \
-    --hidden-import pygame \
+    --hidden-import miniaudio \
+    --hidden-import sounddevice \
+    --hidden-import scipy.signal \
+    --collect-all sounddevice \
     --icon assets/icons/logo.png \
     --noconsole \
     main.py
@@ -60,7 +63,7 @@ Package: ${APP_NAME}
 Version: ${VERSION}
 Architecture: amd64
 Maintainer: Soko James <s0k0j4m3s@gmail.com>
-Depends: libxcb-cursor0, libgl1, libegl1
+Depends: libxcb-cursor0, libgl1, libegl1, libportaudio2
 Description: Know The Lyrics - Desktop lyrics player
  Nyimbo is a professional desktop lyrics display application
  featuring synced lyrics (LRC format), auto-download from LRCLIB,

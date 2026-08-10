@@ -39,7 +39,8 @@ class LicensePage(QWidget):
                 if os.path.exists(path):
                     with open(path, 'r', encoding='utf-8') as f:
                         return f.read()
-            except:
+            except OSError as e:
+                print(f"Could not read license file '{path}': {e}")
                 continue
         
         return "ERROR: LICENSE file not found in the project directory."
