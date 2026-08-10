@@ -635,7 +635,7 @@ class MainWindow(QMainWindow):
         worker = self._lyrics_worker
         if worker is not None and worker.isRunning():
             try:
-                worker.finished.disconnect(self._on_lyrics_autofetch_finished)
+                worker.finished.disconnect()
             except TypeError:
                 pass
             worker.quit()
@@ -664,14 +664,8 @@ class MainWindow(QMainWindow):
             if prompt.accepted:
                 artist, title = prompt.get_artist_title()
                 self.statusbar.showMessage(f"Searching lyrics for: {artist} - {title}")
-                lrc_content = self.lyrics_engine.download_lrc(file_path, artist, title)
-                if lrc_content:
-                    self.lyrics_engine.load_from_string(lrc_content)
-                    self.statusbar.showMessage("Lyrics downloaded and embedded!")
-                else:
-                    reason = self.lyrics_engine.last_error or "No lyrics found online"
-                    self.statusbar.showMessage(reason)
-                    self.dashboard.set_current_lyric(reason)
+                self.dashboard.set_current_lyric("Searching lyrics online...")
+                self._start_manual_lyrics_fetch(file_path, artist, title)
             else:
                 lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
                 if lrc_content:
@@ -681,6 +675,29 @@ class MainWindow(QMainWindow):
                     self.dashboard.set_current_lyric("No lyrics found")
         else:
             self.dashboard.set_current_lyric("No lyrics loaded")
+
+    def _start_manual_lyrics_fetch(self, file_path, artist, title):
+        # Same threaded worker as autofetch - runs download_lrc() (which can
+        # block for several seconds on network I/O) off the UI thread so the
+        # manual "search again" path from the prompt dialog doesn't freeze
+        # the window the way calling lyrics_engine.download_lrc() directly
+        # here used to.
+        self._cancel_lyrics_fetch()
+        self._lyrics_worker = LyricsFetchWorker(self.lyrics_engine, file_path, artist, title)
+        self._lyrics_worker.finished.connect(self._on_manual_lyrics_fetch_finished)
+        self._lyrics_worker.start()
+
+    def _on_manual_lyrics_fetch_finished(self, file_path, content, artist, title):
+        self._lyrics_worker = None
+        if file_path != self.audio.file_path:
+            return
+        if content and content.strip():
+            self.lyrics_engine.load_from_string(content)
+            self.statusbar.showMessage("Lyrics downloaded and embedded!")
+        else:
+            reason = self.lyrics_engine.last_error or "No lyrics found online"
+            self.statusbar.showMessage(reason)
+            self.dashboard.set_current_lyric(reason)
     
     def _read_tagged_title_artist(self, file_path):
         try:
