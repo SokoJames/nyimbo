@@ -1,200 +1,234 @@
-import sys
-from PyQt6.QtCore import Qt, QPoint
-from PyQt6.QtWidgets import (
-    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton,
-    QGraphicsDropShadowEffect
-)
-from PyQt6.QtGui import QFont, QFontMetrics, QColor
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QApplication
+from PyQt6.QtCore import Qt, QTimer, QRect
+from PyQt6.QtGui import QFont, QGuiApplication
 
 
 class FloatingLyrics(QWidget):
-    """
-    Floating overlay window for lyrics display.
-    Uses dynamic font metrics to perfectly fit long lyrics, paired with 
-    modern semi-transparent overlay styling.
-    """
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.drag_position = QPoint()
-        self._init_ui()
+        super().__init__(None)
+        self.parent = parent
+        self.drag_pos = None
+        self._current_is_dark_text = False  # tracks current text color mode
+        self._locked_center = None  # anchor point that stays fixed across resizes
+        self.setup_ui()
+        self.hide()
 
-    def _init_ui(self):
+        # Timer that periodically samples what's behind the widget and
+        # switches text color between white/black for readability.
+        self.bg_timer = QTimer(self)
+        self.bg_timer.setInterval(500)  # check twice a second
+        self.bg_timer.timeout.connect(self._update_text_color_for_background)
+        self.bg_timer.start()
+
+    def setup_ui(self):
+        self.setWindowTitle("Nyimbo")
+        self.setMinimumSize(300, 60)
+        self.resize(600, 100)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
-        # Main Layout
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(12, 12, 12, 12)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 5, 20, 5)
+        layout.setSpacing(0)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        # Main Card Overlay
-        self.container = QWidget(self)
-        self.container.setStyleSheet("""
-            QWidget {
-                background-color: rgba(15, 15, 20, 0.88);
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 16px;
-            }
-        """)
-        
-        # Soft Drop Shadow for float effect
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(25)
-        shadow.setColor(QColor(0, 0, 0, 160))
-        shadow.setOffset(0, 8)
-        self.container.setGraphicsEffect(shadow)
+        self.lyrics_label = QLabel("")
+        self.lyrics_label.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
+        self.lyrics_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lyrics_label.setWordWrap(True)
+        self.lyrics_label.setMinimumHeight(50)
 
-        container_layout = QVBoxLayout(self.container)
-        container_layout.setContentsMargins(16, 12, 16, 16)
+        # Text-shadow keeps the label legible on any background while the
+        # color itself still adapts (white text / black text) below.
+        self._apply_text_style(dark_text=False)
 
-        # Header bar
-        header_layout = QHBoxLayout()
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        
-        self.title_label = QLabel("LYRICS", self.container)
-        self.title_label.setStyleSheet("""
-            color: rgba(255, 255, 255, 0.4);
-            font-size: 10px;
-            font-weight: bold;
-            letter-spacing: 1.5px;
-            border: none;
-            background: transparent;
-        """)
-        header_layout.addWidget(self.title_label)
-        header_layout.addStretch()
+        layout.addWidget(self.lyrics_label)
 
-        self.btn_close = QPushButton("✕", self.container)
-        self.btn_close.setFixedSize(22, 22)
-        self.btn_close.setStyleSheet("""
-            QPushButton {
-                color: rgba(255, 255, 255, 0.5);
-                background-color: rgba(255, 255, 255, 0.05);
-                border: none;
-                border-radius: 11px;
-                font-size: 11px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                color: #ffffff;
-                background-color: rgba(235, 50, 50, 0.8);
-            }
-        """)
-        self.btn_close.clicked.connect(self.hide)
-        header_layout.addWidget(self.btn_close)
+    # ---------- text styling ----------
 
-        container_layout.addLayout(header_layout)
-
-        # Main Lyric Label
-        self.lyric_label = QLabel("...", self.container)
-        self.lyric_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lyric_label.setWordWrap(True)
-        self.lyric_label.setTextFormat(Qt.TextFormat.RichText)
-        self.lyric_label.setStyleSheet("border: none; background: transparent; padding: 4px;")
-        
-        container_layout.addWidget(self.lyric_label)
-        self.layout.addWidget(self.container)
-
-        self.setMinimumWidth(400)
-        self.resize(540, 130)
-
-    def _get_fitted_font_size(self, text: str, max_width: int, max_height: int) -> int:
-        """
-        Uses QFontMetrics to calculate the largest font size that perfectly 
-        fits the text inside the window without overflowing.
-        """
-        target_width = max_width - 60
-        target_height = max_height - 50
-
-        for size in range(20, 8, -1):
-            font = QFont("Segoe UI", size, QFont.Weight.Bold)
-            metrics = QFontMetrics(font)
-            rect = metrics.boundingRect(
-                0, 0, target_width, 2000, 
-                Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter, 
-                text
-            )
-            if rect.height() <= target_height:
-                return size
-        return 9
-
-    def set_text(self, text: str):
-        """Direct static update using dynamic pixel fitting."""
-        clean_text = str(text).strip() if text else "..."
-        
-        # Determine optimal height based on character volume
-        length = len(clean_text)
-        if length < 40:
-            new_height = 120
-        elif length < 90:
-            new_height = 140
-        elif length < 160:
-            new_height = 170
+    def _apply_text_style(self, dark_text: bool):
+        """Switch label color, adding an outline-ish shadow so it stays
+        readable even mid-transition or on busy backgrounds."""
+        if dark_text:
+            color = "black"
+            shadow = "rgba(255, 255, 255, 180)"
         else:
-            new_height = 210
+            color = "white"
+            shadow = "rgba(0, 0, 0, 180)"
 
-        self.resize(self.width(), new_height)
+        self.lyrics_label.setStyleSheet(f"""
+            QLabel {{
+                color: {color};
+                background: transparent;
+            }}
+        """)
 
-        # Calculate exact fitted font size
-        font_size = self._get_fitted_font_size(clean_text, self.width(), new_height)
-        
-        formatted_html = f"""
-        <div style='
-            color: #ffffff; 
-            font-family: "Segoe UI", sans-serif;
-            font-size: {font_size}px; 
-            font-weight: 700;
-            line-height: 1.3;
-            text-align: center;'>
-            {clean_text}
-        </div>
-        """
-        self.lyric_label.setText(formatted_html)
+        # A simple text-shadow via rich text isn't supported by QLabel's
+        # stylesheet text-shadow property reliably, so we fake an outline
+        # using QGraphicsDropShadowEffect instead.
+        from PyQt6.QtWidgets import QGraphicsDropShadowEffect
+        from PyQt6.QtGui import QColor
+        effect = QGraphicsDropShadowEffect(self.lyrics_label)
+        effect.setBlurRadius(6)
+        effect.setOffset(0, 0)
+        effect.setColor(QColor(shadow))
+        self.lyrics_label.setGraphicsEffect(effect)
 
-    def update_lyric_text(self, text: str):
-        """Alias method for set_text."""
-        self.set_text(text)
+        self._current_is_dark_text = dark_text
 
-    def update_lyrics(self, current: str = "", prev: str = "", nxt: str = ""):
-        """
-        Displays 3-line contextual lyrics with Spotify-style fading 
-        for previous and upcoming lines.
-        """
-        if prev or nxt:
-            combined_len = len(prev) + len(current) + len(nxt)
-            new_height = 160 if combined_len < 100 else 220
-            self.resize(self.width(), new_height)
+    def _update_text_color_for_background(self):
+        """Grab the screen pixels currently behind this widget and decide
+        whether black or white text reads better on top of them."""
+        if not self.isVisible():
+            return
 
-            font_size = self._get_fitted_font_size(current, self.width(), new_height)
-            sub_size = max(font_size - 3, 9)
+        screen = QGuiApplication.screenAt(self.geometry().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return
 
-            html = "<div style='font-family: \"Segoe UI\", sans-serif; text-align: center; line-height: 1.3;'>"
-            if prev:
-                html += f"<div style='color: rgba(255, 255, 255, 0.35); font-size: {sub_size}px; font-weight: 500; margin-bottom: 4px;'>{prev}</div>"
-            
-            html += f"<div style='color: #ffffff; font-size: {font_size}px; font-weight: 700;'>{current if current else '...'}</div>"
-            
-            if nxt:
-                html += f"<div style='color: rgba(255, 255, 255, 0.35); font-size: {sub_size}px; font-weight: 500; margin-top: 4px;'>{nxt}</div>"
-            
-            html += "</div>"
-            self.lyric_label.setText(html)
-        else:
-            self.set_text(current)
+        geo = self.geometry()
+        # grabWindow(0, ...) grabs the composited desktop; since our own
+        # background is fully transparent, this samples what's underneath.
+        pixmap = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
+        if pixmap.isNull():
+            return
 
-    # Window Drag Controls
+        image = pixmap.toImage()
+        # Downscale for a fast average-brightness estimate.
+        small = image.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio,
+                              Qt.TransformationMode.FastTransformation)
+
+        total_luminance = 0
+        count = 0
+        for y in range(small.height()):
+            for x in range(small.width()):
+                pixel = small.pixelColor(x, y)
+                # Skip near-transparent samples where possible; QImage from
+                # grabWindow is opaque (desktop composite), so this is just
+                # a straightforward luminance average.
+                r, g, b = pixel.red(), pixel.green(), pixel.blue()
+                luminance = 0.299 * r + 0.587 * g + 0.114 * b
+                total_luminance += luminance
+                count += 1
+
+        if count == 0:
+            return
+
+        avg_luminance = total_luminance / count
+        should_be_dark = avg_luminance > 180  # bright/white-ish background
+
+        if should_be_dark != self._current_is_dark_text:
+            self._apply_text_style(dark_text=should_be_dark)
+
+    # ---------- lyrics updates ----------
+
+    def update_lyrics(self, current_text, previous_text="", next_text=""):
+        if current_text:
+            self.lyrics_label.setText(current_text)
+            self._resize_within_bounds()
+
+    def update_progress(self, progress):
+        pass
+
+    # ---------- keep the widget inside the screen border ----------
+
+    def _resize_within_bounds(self):
+        """Resize to fit the text, but never exceed the current screen's
+        available geometry. Crucially, the widget's CENTER point is kept
+        fixed across resizes, so when lyric text changes length the box
+        grows/shrinks in place instead of visibly drifting left/right or
+        up/down. The only time the position itself changes is if the
+        resize would otherwise push an edge off-screen."""
+        screen = QGuiApplication.screenAt(self.geometry().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        available: QRect = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+
+        # Anchor: wherever the user last dragged it to (or its current
+        # position, the first time this runs).
+        anchor_center = self._locked_center if self._locked_center is not None else self.geometry().center()
+
+        # Cap the label's width so wordWrap actually wraps instead of the
+        # window growing past the screen edge.
+        max_width = min(1000, available.width() - 40)
+        self.lyrics_label.setMaximumWidth(max_width)
+
+        self.adjustSize()
+
+        # Clamp size itself to the available screen area.
+        new_width = min(self.width(), available.width())
+        new_height = min(self.height(), available.height())
+        if (new_width, new_height) != (self.width(), self.height()):
+            self.resize(new_width, new_height)
+
+        # Re-center on the anchor point instead of leaving the old
+        # top-left corner in place (that's what caused the drift).
+        new_rect = self.geometry()
+        new_rect.moveCenter(anchor_center)
+        self.setGeometry(new_rect)
+
+        self._clamp_position_to_screen(available)
+
+        # Lock in the (possibly clamped) center as the new anchor so the
+        # next resize keeps this exact spot.
+        self._locked_center = self.geometry().center()
+
+    def _clamp_position_to_screen(self, available: QRect = None):
+        if available is None:
+            screen = QGuiApplication.screenAt(self.geometry().center())
+            if screen is None:
+                screen = QApplication.primaryScreen()
+            available = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+
+        geo = self.geometry()
+        x = geo.x()
+        y = geo.y()
+
+        if x < available.left():
+            x = available.left()
+        if y < available.top():
+            y = available.top()
+        if x + geo.width() > available.right():
+            x = available.right() - geo.width()
+        if y + geo.height() > available.bottom():
+            y = available.bottom() - geo.height()
+
+        self.move(x, y)
+
+    # ---------- dragging ----------
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
     def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.MouseButton.LeftButton and not self.drag_position.isNull():
-            self.move(event.globalPosition().toPoint() - self.drag_position)
+        if self.drag_pos is not None and event.buttons() == Qt.MouseButton.LeftButton:
+            new_pos = event.globalPosition().toPoint() - self.drag_pos
+            self.move(new_pos)
+            self._clamp_position_to_screen()
+            # Keep the anchor in sync live, so if a lyric update lands
+            # mid-drag it doesn't snap back to the old spot.
+            self._locked_center = self.geometry().center()
             event.accept()
 
     def mouseReleaseEvent(self, event):
-        self.drag_position = QPoint()
-        event.accept()
+        if self.drag_pos is not None:
+            self.drag_pos = None
+            # Lock this as the fixed position: future resizes (new lyric
+            # lines, longer/shorter text, etc.) will anchor to this exact
+            # center instead of drifting.
+            self._locked_center = self.geometry().center()
+
+    def mouseDoubleClickEvent(self, event):
+        self.hide()
+        if self.parent:
+            self.parent.showNormal()
+            self.parent.activateWindow()

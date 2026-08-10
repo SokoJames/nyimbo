@@ -38,18 +38,15 @@ class MainWindow(QMainWindow):
         self.dark_mode = False
         self.original_cover = None
         self.new_cover_data = None
-        # Raw cover-art bytes for whatever track is currently loaded (kept in
-        # sync in _load_cover_art), so other components like VideoRecorder
-        # can read the real embedded art without re-parsing the file.
         self.current_cover_data = None
         self.repeat_mode = 0
         self.shuffle_mode = False
         self._floating_lyrics_enabled = False
         self.seek_pending = None
         self._lyrics_worker = None
-        self._lyrics_pending_fetch = None  # (file_path, artist, title) deferred until playback starts
+        self._lyrics_pending_fetch = None
         self._song_finish_guard = False
-        self._shuffle_bag = []  # remaining row indices for the current shuffle cycle
+        self._shuffle_bag = []
         self.settings = QSettings("Nyimbo", "Nyimbo")
         self.floating_lyrics = FloatingLyrics(self)
         self.about_page = AboutPage(self)
@@ -187,16 +184,10 @@ class MainWindow(QMainWindow):
         self.content_stack.setCurrentIndex(2)
     
     def toggle_floating_lyrics(self, checked=False):
-        """Turns the floating-lyrics *feature* on/off. This alone never shows
-        the overlay - it only shows once the app is also minimized (see
-        _sync_floating_lyrics_visibility / changeEvent)."""
         self._floating_lyrics_enabled = checked
         self._sync_floating_lyrics_visibility()
 
     def _sync_floating_lyrics_visibility(self):
-        """Single source of truth for whether the overlay should be on
-        screen: only when the feature is enabled AND the window is
-        minimized. Called on toggle and on every window-state change."""
         if getattr(self, "_floating_lyrics_enabled", False) and self.isMinimized():
             self.floating_lyrics.show()
         else:
@@ -258,7 +249,6 @@ class MainWindow(QMainWindow):
             QSlider::handle:horizontal {{ background: {accent}; width: 10px; margin: -4px 0; border-radius: 5px; }}
             QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 1px; }}
 
-            /* Equalizer page */
             #equalizerPage {{ background-color: {scroll_bg}; }}
             #eqTitle {{ color: {text}; font-size: 16px; font-weight: bold; }}
             #eqValueLabel {{ color: {text_secondary}; font-size: 11px; }}
@@ -283,7 +273,6 @@ class MainWindow(QMainWindow):
             QSplitter::handle {{ background-color: {border}; }}
             QScrollArea {{ border: none; background: transparent; }}
             
-            /* About Page styles */
             QLabel#aboutLogo {{ }}
             QLabel#aboutName {{ color: {text}; }}
             QLabel#aboutMotto {{ color: {text_secondary}; }}
@@ -353,8 +342,6 @@ class MainWindow(QMainWindow):
         self._update_shuffle_style()
 
     def on_playlist_changed(self):
-        """Called whenever the playlist's contents change (add/remove) so any
-        in-progress shuffle cycle doesn't reference stale row indices."""
         self._shuffle_bag = []
     
     def show_metadata_panel(self):
@@ -370,9 +357,6 @@ class MainWindow(QMainWindow):
     # --- Equalizer -------------------------------------------------------
 
     def _wire_equalizer(self):
-        """Connect the equalizer page's widgets to self.audio.equalizer.
-        Applies to every track (the Equalizer instance lives on AudioEngine
-        and its band gains persist across load()/design() calls)."""
         ep = self.equalizer_panel
 
         for i, slider in enumerate(ep.sliders):
@@ -382,7 +366,6 @@ class MainWindow(QMainWindow):
         ep.enable_checkbox.toggled.connect(self._on_eq_enabled_toggled)
         ep.reset_btn.clicked.connect(self._on_eq_reset)
 
-        # Reflect the engine's starting state (Flat / enabled) in the UI.
         ep.sync_sliders_to_gains(self.audio.equalizer.gains)
         ep.preset_combo.blockSignals(True)
         ep.preset_combo.setCurrentText(self.audio.equalizer.preset_name)
@@ -400,7 +383,7 @@ class MainWindow(QMainWindow):
 
     def _on_eq_preset_changed(self, name):
         if name not in EQ_PRESETS:
-            return  # ignore programmatic "Custom" entries typed via slider drag
+            return
         self.audio.equalizer.load_preset(name)
         self.equalizer_panel.sync_sliders_to_gains(self.audio.equalizer.gains)
 
@@ -557,16 +540,7 @@ class MainWindow(QMainWindow):
     def open_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder", "", QFileDialog.Option.ShowDirsOnly)
         if folder:
-            audio_extensions = ('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma')
-            audio_files = []
-            for root, dirs, files in os.walk(folder):
-                for file in sorted(files):
-                    if file.lower().endswith(audio_extensions):
-                        audio_files.append(os.path.join(root, file))
-            for fp in audio_files:
-                self.playlist_panel.add_item(fp)
-            if audio_files and not self.audio.file_path:
-                self.load_audio(audio_files[0])
+            self.playlist_panel.add_album(folder)
     
     def open_lrc_file(self):
         if not self.audio.file_path:
@@ -586,8 +560,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Error", "Could not parse lyrics file.")
     
     def playlist_item_clicked(self, item):
-        file_path = item.data(Qt.ItemDataRole.UserRole)
-        self.load_audio(file_path)
+        """Handle when a playlist item is clicked - works with singles and album songs."""
+        item_type = item.data(self.playlist_panel.TYPE_ROLE)
+        if item_type in ('song', 'single'):
+            file_path = item.data(self.playlist_panel.PATH_ROLE)
+            if file_path and os.path.exists(file_path):
+                self.load_audio(file_path)
     
     def load_audio(self, file_path, autoplay=True):
         self.timer.stop()
@@ -600,9 +578,6 @@ class MainWindow(QMainWindow):
             return
 
         file_name = os.path.basename(file_path)
-        # Prefer whatever is actually embedded in the file's tags (so edits made
-        # in the metadata panel show up immediately); only fall back to guessing
-        # from the filename for whichever of artist/title isn't tagged.
         tagged_artist, tagged_title = self._read_tagged_title_artist(file_path)
         guessed_artist, guessed_title = self.lyrics_engine.guess_artist_title(file_path)
         artist = tagged_artist or guessed_artist
@@ -618,8 +593,6 @@ class MainWindow(QMainWindow):
         self._load_cover_art(file_path)
         self.new_cover_data = None
 
-        # Drop the previous song's lyric list before loading the new one -
-        # keeps only one track's worth of lyrics in memory at a time.
         self.lyrics_engine.lyrics = []
         self.lyrics_engine.current_index = -1
         self.lyrics_engine.timing_offset = 0
@@ -629,17 +602,13 @@ class MainWindow(QMainWindow):
 
         self._song_finish_guard = False
         if autoplay:
-            # Start audio immediately - lyrics lookup/search must never delay playback.
             self.audio.play()
             self.timer.start()
             self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
-            # Only switch the view to lyrics now that the song has actually started.
             self.show_lyrics_view()
         else:
-            # Restoring a track without playing it - leave it paused/ready.
             self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
 
-        # Cheap local check first (embedded tag / sibling .lrc file, no network).
         lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
         if lrc_content and lrc_content.strip():
             self.lyrics_engine.load_from_string(lrc_content)
@@ -647,23 +616,15 @@ class MainWindow(QMainWindow):
             return
 
         if autoplay:
-            # Blank/missing lyrics detected -> auto-search online silently in
-            # the background. No dialog yet; manual entry is only a fallback.
             self.dashboard.set_current_lyric("Searching lyrics online...")
             self.statusbar.showMessage(f"Searching lyrics for: {artist or '?'} - {title or file_name}...")
             self._start_lyrics_autofetch(file_path, artist, title)
         else:
-            # Don't fire a background network request for a track that isn't
-            # playing yet - defer it until the user actually presses play.
             self._lyrics_pending_fetch = (file_path, artist, title)
 
     def show_lyrics_view(self):
-        """Switch to the lyrics dashboard - only once a song is actually playing,
-        so there's nothing to jump to before playback has started."""
         if self.audio.file_path and self.audio.is_playing:
             self.content_stack.setCurrentIndex(0)
-
-    # --- Background (auto) lyrics search -----------------------------------
 
     def _start_lyrics_autofetch(self, file_path, artist, title):
         self._lyrics_worker = LyricsFetchWorker(self.lyrics_engine, file_path, artist, title)
@@ -683,14 +644,12 @@ class MainWindow(QMainWindow):
 
     def _on_lyrics_autofetch_finished(self, file_path, content, artist, title):
         self._lyrics_worker = None
-        # The user may have switched songs while this was in flight - discard stale results.
         if file_path != self.audio.file_path:
             return
         if content and content.strip():
             self.lyrics_engine.load_from_string(content)
             self.statusbar.showMessage("Lyrics found and embedded!")
         else:
-            # Auto-search came up blank -> fall back to manual entry.
             reason = self.lyrics_engine.last_error
             if reason:
                 self.statusbar.showMessage(reason)
@@ -724,8 +683,6 @@ class MainWindow(QMainWindow):
             self.dashboard.set_current_lyric("No lyrics loaded")
     
     def _read_tagged_title_artist(self, file_path):
-        """Read title/artist straight from the file's embedded tags (if any),
-        so a freshly-saved edit is reflected without waiting on a filename guess."""
         try:
             ext = os.path.splitext(file_path)[1].lower()
             if ext == '.mp3':
@@ -848,12 +805,6 @@ class MainWindow(QMainWindow):
             self.dashboard.progress_slider.blockSignals(False)
 
         current_text, prev_text, nxt_text = "", "", ""
-        
-        # Ensure lyrics engine has loaded active track lyrics
-        if hasattr(self, 'current_track') and self.current_track:
-            track_path = getattr(self.current_track, 'file_path', None) or getattr(self.current_track, 'path', None)
-            if track_path and hasattr(self.lyrics_engine, 'load_lyrics_for_track'):
-                self.lyrics_engine.load_lyrics_for_track(track_path)
 
         if self.lyrics_engine.has_lyrics():
             current, idx = self.lyrics_engine.get_current_lyric(pos_ms)
@@ -865,19 +816,17 @@ class MainWindow(QMainWindow):
                 if hasattr(self, 'floating_lyrics') and self.floating_lyrics.isVisible():
                     self.floating_lyrics.update_lyrics(current_text, prev_text, nxt_text)
 
-        # Write frame continuously to video recorder
         if hasattr(self, 'video_recorder') and self.video_recorder and self.video_recorder.is_recording:
             self.video_recorder.write_frame(current_text, prev_text, nxt_text, position_seconds=pos)
 
     def _on_song_finished(self):
-        """Called once, when a track finishes playing on its own."""
         if self._song_finish_guard:
             return
         self._song_finish_guard = True
         self.timer.stop()
         self.audio.stop()
 
-        if self.repeat_mode == 1:  # Repeat One - replay the same track
+        if self.repeat_mode == 1:
             self._song_finish_guard = False
             self.audio.seek(0)
             self.timer.start()
@@ -893,14 +842,7 @@ class MainWindow(QMainWindow):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if os.path.isdir(path):
-                audio_files = []
-                for root, dirs, files in os.walk(path):
-                    for file in sorted(files):
-                        if file.lower().endswith(('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma')):
-                            audio_files.append(os.path.join(root, file))
-                for fp in audio_files: self.playlist_panel.add_item(fp)
-                if audio_files and first_to_load is None:
-                    first_to_load = audio_files[0]
+                self.playlist_panel.add_album(path)
             elif path.lower().endswith(('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma')):
                 self.playlist_panel.add_item(path)
                 if first_to_load is None:
@@ -909,69 +851,106 @@ class MainWindow(QMainWindow):
             self.load_audio(first_to_load)
 
     def prev_song(self):
-        """Play previous song in playlist"""
-        count = self.playlist_panel.list_widget.count()
+        """Play previous song in playlist - works inside albums and singles."""
+        playlist = self.playlist_panel.get_list()
+        count = playlist.count()
         if count == 0:
             return
-        current_row = self.playlist_panel.list_widget.currentRow()
-        if current_row > 0:
-            prev_row = current_row - 1
-        elif self.repeat_mode == 2:  # Repeat All - wrap to the end
-            prev_row = count - 1
-        else:
+        
+        current_row = playlist.currentRow()
+        if current_row <= 0:
             return
-        self.playlist_panel.list_widget.setCurrentRow(prev_row)
-        item = self.playlist_panel.list_widget.currentItem()
-        if item:
-            self.load_audio(item.data(Qt.ItemDataRole.UserRole))
+        
+        # Find the previous playable item (song or single)
+        prev_row = current_row - 1
+        while prev_row >= 0:
+            item = playlist.item(prev_row)
+            item_type = item.data(self.playlist_panel.TYPE_ROLE)
+            if item_type in ('song', 'single'):
+                file_path = item.data(self.playlist_panel.PATH_ROLE)
+                if file_path and os.path.exists(file_path):
+                    playlist.setCurrentRow(prev_row)
+                    self.load_audio(file_path)
+                    return
+            prev_row -= 1
 
     def next_song(self):
-        """Play next song in playlist (manual skip)."""
+        """Play next song in playlist (manual skip) - works inside albums and singles."""
         self._advance_to_next(auto=False)
 
     def _advance_to_next(self, auto: bool):
         """Move to the next track. When auto=True this is being called because
-        the current song finished on its own, so an empty end-of-playlist
-        (with Repeat off) stops playback instead of doing nothing."""
-        count = self.playlist_panel.list_widget.count()
+        the current song finished on its own."""
+        playlist = self.playlist_panel.get_list()
+        count = playlist.count()
         if count == 0:
             if auto:
                 self.stop_playback()
             return
 
-        current_row = self.playlist_panel.list_widget.currentRow()
+        current_row = playlist.currentRow()
 
         if self.shuffle_mode and count > 1:
             next_row = self._next_shuffle_row(current_row, count)
+            if next_row is not None:
+                playlist.setCurrentRow(next_row)
+                item = playlist.item(next_row)
+                item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                if item_type in ('song', 'single'):
+                    file_path = item.data(self.playlist_panel.PATH_ROLE)
+                    if file_path and os.path.exists(file_path):
+                        self.load_audio(file_path)
+                        return
         else:
+            # Find the next playable item (song or single)
             next_row = current_row + 1
-            if next_row >= count:
-                if self.repeat_mode == 2:  # Repeat All - loop back to start
-                    next_row = 0
-                elif auto:
-                    self.stop_playback()
-                    return
-                else:
-                    return  # manual "next" at end of list with repeat off: no-op
+            while next_row < count:
+                item = playlist.item(next_row)
+                item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                if item_type in ('song', 'single'):
+                    file_path = item.data(self.playlist_panel.PATH_ROLE)
+                    if file_path and os.path.exists(file_path):
+                        playlist.setCurrentRow(next_row)
+                        self.load_audio(file_path)
+                        return
+                next_row += 1
+            
+            # Wrap around if Repeat All is enabled
+            if self.repeat_mode == 2 and count > 0:
+                next_row = 0
+                while next_row < count:
+                    item = playlist.item(next_row)
+                    item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                    if item_type in ('song', 'single'):
+                        file_path = item.data(self.playlist_panel.PATH_ROLE)
+                        if file_path and os.path.exists(file_path):
+                            playlist.setCurrentRow(next_row)
+                            self.load_audio(file_path)
+                            return
+                    next_row += 1
+            
+            # If we reached here and auto=True, stop playback
+            if auto:
+                self.stop_playback()
 
-        self.playlist_panel.list_widget.setCurrentRow(next_row)
-        item = self.playlist_panel.list_widget.currentItem()
-        if item:
-            self.load_audio(item.data(Qt.ItemDataRole.UserRole))
-
-    def _next_shuffle_row(self, current_row: int, count: int) -> int:
-        """Shuffle-bag: plays through every track once, in random order,
-        before any repeats - rather than picking independently at random
-        each time (which can replay the same couple of songs back-to-back).
-        Keeps only a plain list of row indices in memory (bounded by
-        playlist size, freed and rebuilt on each cycle)."""
+    def _next_shuffle_row(self, current_row: int, count: int):
+        """Shuffle-bag: plays through every playable track once, in random order."""
         if not self._shuffle_bag:
             import random
-            self._shuffle_bag = [i for i in range(count) if i != current_row]
+            playlist = self.playlist_panel.get_list()
+            playable_rows = []
+            for i in range(count):
+                item = playlist.item(i)
+                item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                if item_type in ('song', 'single'):
+                    playable_rows.append(i)
+            
+            self._shuffle_bag = [i for i in playable_rows if i != current_row]
             random.shuffle(self._shuffle_bag)
             if not self._shuffle_bag:
-                return current_row  # only one track in the playlist
-        return self._shuffle_bag.pop()
+                return None
+        
+        return self._shuffle_bag.pop() if self._shuffle_bag else None
 
     def keyPressEvent(self, event):
         if not self.isActiveWindow():
@@ -1013,15 +992,22 @@ class MainWindow(QMainWindow):
         event.accept()
 
     # --- Session persistence -------------------------------------------
-    # Only plain strings/ints/bools are stored here (paths, prefs, window
-    # geometry) - never audio or lyrics content - so this stays a tiny
-    # footprint on disk regardless of playlist size.
 
     def _save_session(self):
-        paths = [self.playlist_panel.list_widget.item(i).data(Qt.ItemDataRole.UserRole)
-                  for i in range(self.playlist_panel.list_widget.count())]
+        playlist = self.playlist_panel.get_list()
+        paths = []
+        for i in range(playlist.count()):
+            item = playlist.item(i)
+            if item:
+                item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                if item_type == 'single':
+                    paths.append(item.data(self.playlist_panel.PATH_ROLE))
+                elif item_type == 'album':
+                    album = item.data(self.playlist_panel.ALBUM_ROLE)
+                    if album:
+                        paths.append(album['path'])
         self.settings.setValue("playlist/paths", paths)
-        self.settings.setValue("playlist/current_row", self.playlist_panel.list_widget.currentRow())
+        self.settings.setValue("playlist/current_row", playlist.currentRow())
         self.settings.setValue("playback/volume", self.header.volume_slider.value())
         self.settings.setValue("playback/repeat_mode", self.repeat_mode)
         self.settings.setValue("playback/shuffle_mode", self.shuffle_mode)
@@ -1034,8 +1020,11 @@ class MainWindow(QMainWindow):
         if isinstance(paths, str):
             paths = [paths] if paths else []
         for p in paths or []:
-            if p and os.path.isfile(p):
-                self.playlist_panel.add_item(p)
+            if p and os.path.exists(p):
+                if os.path.isdir(p):
+                    self.playlist_panel.add_album(p)
+                elif os.path.isfile(p):
+                    self.playlist_panel.add_item(p)
 
         self.header.volume_slider.setValue(self.settings.value("playback/volume", 80, type=int))
 
@@ -1055,12 +1044,14 @@ class MainWindow(QMainWindow):
         if geometry is not None:
             self.restoreGeometry(geometry)
 
-        count = self.playlist_panel.list_widget.count()
+        playlist = self.playlist_panel.get_list()
+        count = playlist.count()
         if count:
             row = self.settings.value("playlist/current_row", 0, type=int)
             row = max(0, min(row, count - 1))
-            self.playlist_panel.list_widget.setCurrentRow(row)
-            item = self.playlist_panel.list_widget.currentItem()
+            playlist.setCurrentRow(row)
+            item = playlist.currentItem()
             if item:
-                # Show the last track's info without auto-playing on launch.
-                self.load_audio(item.data(Qt.ItemDataRole.UserRole), autoplay=False)
+                item_type = item.data(self.playlist_panel.TYPE_ROLE)
+                if item_type in ('song', 'single'):
+                    self.load_audio(item.data(self.playlist_panel.PATH_ROLE), autoplay=False)
