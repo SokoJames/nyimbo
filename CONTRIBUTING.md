@@ -95,6 +95,13 @@ source venv/Scripts/activate
 pip install -r requirements.txt
 ````
 
+## Modules
+If you encounter an error when installing miniaudio==1.57 in Python3 newer versions, use 
+
+````bash
+pip install git+https://github.com/irmen/pyminiaudio.git
+````
+
 ## File Upload
 ````bash
 git status

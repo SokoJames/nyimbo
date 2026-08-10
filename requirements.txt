@@ -1,6 +1,6 @@
 PyQt6>=6.4
 mutagen>=1.46
-miniaudio>=1.60
 sounddevice>=0.4.6
 numpy>=1.24
 scipy>=1.10
+miniaudio==1.57
