@@ -77,6 +77,13 @@ class AudioEngine:
             self._channels = channels
             self._frame_pos = 0
             self._busy = False
+            # Seed with the stream's declared latency so get_position() has
+            # a reasonable value before the first callback has run and
+            # measured the real one.
+            try:
+                self._measured_latency = float(new_stream.latency or 0.0)
+            except Exception:
+                self._measured_latency = 0.0
         self._stream = new_stream
 
         self.duration = len(samples) / samplerate if samplerate else 0.0
@@ -133,7 +140,12 @@ class AudioEngine:
             # whatever was nominally requested when the stream was opened.
             try:
                 measured = time_info.outputBufferDacTime - time_info.currentTime
-                if measured >= 0:
+                # Some backends report currentTime/outputBufferDacTime as
+                # equal or unset (both 0), which would look like "zero
+                # latency" and wipe out a perfectly good prior measurement.
+                # Only trust a measurement that's clearly a real, positive
+                # reading.
+                if measured > 0.0005:
                     self._measured_latency = measured
             except Exception:
                 pass
@@ -187,25 +199,20 @@ class AudioEngine:
         self.started = True
 
     def get_position(self) -> float:
-        """Playback position in seconds, adjusted for output device latency.
+        """Playback position in seconds, adjusted for real output latency.
 
         _frame_pos tracks how many frames have been handed to the output
         stream's callback - not how many have actually reached the speaker
-        yet. There's real buffering delay between the two (the device's
-        reported `latency`), so without compensating for it, this reports a
-        position that's further along than what's actually audible right
-        now. Since the video syncs its clock to this value, that made the
-        picture run ahead of the sound - i.e. the sound was perceptibly
-        "behind" the video, even though internally everything looked fine.
+        yet. _measured_latency (updated live from PortAudio's own DAC
+        timing inside _callback, seeded from the stream's declared latency
+        until the first callback runs) is the gap between the two. Without
+        subtracting it, this would report a position further along than
+        what's actually audible, which is what made the video (synced to
+        this value) run visibly ahead of the sound.
         """
         with self._lock:
             pos = self._frame_pos / self._samplerate if self._samplerate else 0.0
-        latency = 0.0
-        if self._stream is not None:
-            try:
-                latency = float(self._stream.latency or 0.0)
-            except Exception:
-                latency = 0.0
+            latency = self._measured_latency
         return max(0.0, pos - latency)
 
     def is_busy(self) -> bool:

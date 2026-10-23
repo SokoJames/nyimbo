@@ -3,8 +3,8 @@ set -e
 
 # Read version
 if [ ! -f "version.txt" ]; then
-    echo "Error: version.txt not found!"
-    exit 1
+echo "Error: version.txt not found!"
+exit 1
 fi
 VERSION=$(cat version.txt | tr -d '[:space:]')
 APP_NAME="nyimbo"
@@ -25,26 +25,27 @@ pip install pyinstaller PyQt6 mutagen miniaudio sounddevice numpy scipy
 
 echo ""
 echo "[2/3] Building executable with PyInstaller..."
-pyinstaller --clean --onefile \
-    --name ${APP_NAME} \
-    --add-data "assets:assets" \
-    --add-data "version.txt:." \
-    --add-data "LICENSE:." \
-    --hidden-import PyQt6.QtCore \
-    --hidden-import PyQt6.QtGui \
-    --hidden-import PyQt6.QtWidgets \
-    --hidden-import mutagen \
-    --hidden-import mutagen.mp3 \
-    --hidden-import mutagen.id3 \
-    --hidden-import mutagen.flac \
-    --hidden-import mutagen.mp4 \
-    --hidden-import miniaudio \
-    --hidden-import sounddevice \
-    --hidden-import scipy.signal \
-    --collect-all sounddevice \
-    --icon assets/icons/logo.png \
-    --noconsole \
-    main.py
+pyinstaller --clean --onedir \
+--name ${APP_NAME} \
+--add-data "assets:assets" \
+--add-data "version.txt:." \
+--add-data "LICENSE:." \
+--hidden-import PyQt6.QtCore \
+--hidden-import PyQt6.QtGui \
+--hidden-import PyQt6.QtWidgets \
+--hidden-import mutagen \
+--hidden-import mutagen.mp3 \
+--hidden-import mutagen.id3 \
+--hidden-import mutagen.flac \
+--hidden-import mutagen.mp4 \
+--hidden-import miniaudio \
+--hidden-import sounddevice \
+--hidden-import scipy.signal \
+--collect-all sounddevice \
+--collect-all PyQt6 \
+--icon assets/icons/logo.png \
+--noconsole \
+main.py
 
 echo ""
 echo "[3/3] Creating .deb package..."
@@ -103,7 +104,7 @@ POSTINST
 chmod 755 "${PACKAGE}/DEBIAN/postinst"
 
 # Copy executable
-cp dist/${APP_NAME} "${PACKAGE}${APP_DIR}/"
+cp -r dist/${APP_NAME}/. "${PACKAGE}${APP_DIR}/"
 
 # Copy assets and files
 cp -r assets "${PACKAGE}${APP_DIR}/"
@@ -127,8 +128,15 @@ Keywords=lyrics;music;player;karaoke;sync;
 DESKTOP
 
 # Create launcher script
+# QT_QPA_PLATFORM=xcb is required: the floating lyrics widget relies on
+# WindowStaysOnTopHint and QScreen.grabWindow() (for its live background
+# sampling / adaptive text color). Neither is supported by native Wayland
+# compositors (e.g. GNOME on Ubuntu) - always-on-top hints are ignored
+# and grabWindow() silently returns a null pixmap. Forcing xcb routes the
+# app through XWayland, where both features work normally.
 cat > "${PACKAGE}/usr/local/bin/${APP_NAME}" << LAUNCHER
 #!/bin/bash
+export QT_QPA_PLATFORM=xcb
 exec ${APP_DIR}/${APP_NAME} "\$@"
 LAUNCHER
 chmod 755 "${PACKAGE}/usr/local/bin/${APP_NAME}"

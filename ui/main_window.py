@@ -52,20 +52,18 @@ class MainWindow(QMainWindow):
         self._shuffle_bag = []
         self._is_video_mode = False
         self._audio_loaded = False
-        # Identity of the currently loaded media (the original file passed to
-        # load_audio - i.e. the video file itself when in video mode). Used
-        # to check whether a background lyrics fetch is still relevant to
-        # what's on screen. self.audio.file_path can't be used for this in
-        # video mode: it holds the path to the internally extracted temp
-        # audio .wav, not the video file, so it never matches.
         self._current_media_path = None
+        self._sync_offset = 0.0  # Fine-tuning offset for A/V sync
+        self._video_started = False
+        self._audio_started = False
+        
         self.settings = QSettings("Nyimbo", "Nyimbo")
         self.floating_lyrics = FloatingLyrics(self)
         self.about_page = AboutPage(self)
         
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_playback)
-        self.timer.setInterval(50)
+        self.timer.setInterval(30)  # Faster timer for better sync
         
         self.header = HeaderToolbar(self)
         self.playlist_panel = PlaylistPanel(self)
@@ -77,9 +75,11 @@ class MainWindow(QMainWindow):
         self.setup_menubar()
         self.setup_statusbar()
         
+        # Connect video engine signals
         self.video_engine.frame_ready.connect(self.video_widget.set_frame)
         self.video_engine.video_finished.connect(self._on_video_finished)
         self.video_engine.position_changed.connect(self._on_video_position_changed)
+        self.video_engine.audio_extracted.connect(self._on_audio_extracted)
         
         self.setAcceptDrops(True)
         self._restore_session()
@@ -186,7 +186,7 @@ class MainWindow(QMainWindow):
         float_action = QAction("Floating Lyrics", view_menu)
         float_action.setShortcut("Ctrl+F")
         float_action.setCheckable(True)
-        float_action.setToolTip("Show lyrics in a floating overlay while the app is minimized")
+        float_action.setToolTip("Show lyrics in a floating overlay on top of other windows")
         float_action.triggered.connect(self.toggle_floating_lyrics)
         view_menu.addAction(float_action)
         self.float_action = float_action
@@ -211,8 +211,26 @@ class MainWindow(QMainWindow):
         self._sync_floating_lyrics_visibility()
 
     def _sync_floating_lyrics_visibility(self):
-        if getattr(self, "_floating_lyrics_enabled", False) and self.isMinimized():
+        """Show or hide the floating lyrics widget based on the user's
+        menu toggle. The widget is a top-level window that stays on top
+        of everything regardless of whether the main window is minimized,
+        matching the normal meaning of a 'floating overlay'."""
+        enabled = getattr(self, "_floating_lyrics_enabled", False)
+        print(f"[floating-lyrics-debug] enabled={enabled} "
+              f"mainWindowVisible={self.isVisible()} "
+              f"mainWindowMinimized={self.isMinimized()} "
+              f"floatVisible={self.floating_lyrics.isVisible()} "
+              f"floatMinimized={self.floating_lyrics.isMinimized()}", flush=True)
+        if enabled:
+            # Show as a real top-level overlay. Bring it forward and clear
+            # any stale minimized state the WM might have applied.
             self.floating_lyrics.show()
+            self.floating_lyrics.setWindowState(
+                (self.floating_lyrics.windowState()
+                 & ~Qt.WindowState.WindowMinimized)
+                | Qt.WindowState.WindowActive
+            )
+            self.floating_lyrics.raise_()
         else:
             self.floating_lyrics.hide()
 
@@ -220,6 +238,17 @@ class MainWindow(QMainWindow):
         if event.type() == event.Type.WindowStateChange:
             self._sync_floating_lyrics_visibility()
         super().changeEvent(event)
+
+    def hideEvent(self, event):
+        # Fallback trigger: on some WMs minimizing under XWayland fires a
+        # hide/unmap without ever flipping WindowStateChange the way Qt
+        # expects, so we also re-check visibility here.
+        self._sync_floating_lyrics_visibility()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        self._sync_floating_lyrics_visibility()
+        super().showEvent(event)
     
     def apply_theme(self):
         theme_name = "Dark" if self.dark_mode else "Light"
@@ -589,48 +618,74 @@ class MainWindow(QMainWindow):
             if file_path and os.path.exists(file_path):
                 self.load_audio(file_path)
     
+    def _on_audio_extracted(self, audio_path):
+        """Handle extracted audio from video - now properly synchronized."""
+        if not audio_path or not os.path.exists(audio_path):
+            return
+        
+        # Load the extracted audio
+        if self.audio.load(audio_path):
+            self._audio_loaded = True
+            
+            # Set video's external clock to audio's position for sync
+            self.video_engine.set_external_clock(self.audio.get_position)
+            
+            # Update UI with audio duration
+            dm, ds = divmod(int(self.audio.duration), 60)
+            self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
+            
+            # If video is already playing, start audio
+            if self.video_engine.is_playing:
+                self.audio.play()
+        else:
+            self._audio_loaded = False
+            # No audio, use video's internal clock
+            self.video_engine.set_external_clock(None)
+
     def load_audio(self, file_path, autoplay=True):
+        # Stop everything first
         self.timer.stop()
         self.audio.stop()
         self.video_engine.stop()
         self._is_video_mode = False
         self._audio_loaded = False
+        self._video_started = False
+        self._audio_started = False
         self._cancel_lyrics_fetch()
         self._lyrics_pending_fetch = None
         self._current_media_path = file_path
+        self._sync_offset = 0.0
 
         audio_file_path = file_path
         display_name = os.path.basename(file_path)
 
+        # Check if it's a video file
         if VideoEngine.is_video_file(file_path):
             self._is_video_mode = True
             if not self.video_engine.load(file_path):
                 QMessageBox.critical(self, "Error", "Could not load video file.")
                 return
             
+            # Audio will be loaded when extracted signal fires
             extracted_audio = self.video_engine.get_audio_path()
             if extracted_audio and os.path.exists(extracted_audio):
-                audio_file_path = extracted_audio
-
-        self._audio_loaded = self.audio.load(audio_file_path)
-
-        # Use the audio engine's real playback clock as the authority for
-        # video timing (audio hardware barely drifts; our own Python timer
-        # does, which is why video was gradually ending up behind). With no
-        # usable audio, fall back to the video engine's internal wall-clock.
-        self.video_engine.set_external_clock(self.audio.get_position if self._audio_loaded else None)
-        if not self._audio_loaded and not self._is_video_mode:
-            QMessageBox.critical(self, "Error", "Could not load audio file.")
-            return
-
-        if self._is_video_mode and self.video_engine.video_path:
+                if self.audio.load(extracted_audio):
+                    self._audio_loaded = True
+                    self.video_engine.set_external_clock(self.audio.get_position)
+            else:
+                # No audio yet, wait for extraction
+                self.video_engine.set_external_clock(None)
+            
             display_name = os.path.basename(self.video_engine.video_path)
+        else:
+            # Audio file
+            self._audio_loaded = self.audio.load(file_path)
+            if not self._audio_loaded:
+                QMessageBox.critical(self, "Error", "Could not load audio file.")
+                return
+            self.video_engine.set_external_clock(self.audio.get_position)
 
-        # Artist/title is needed for the lyrics search regardless of whether
-        # audio playback loaded successfully, so it's computed unconditionally
-        # now (previously it was only computed in the _audio_loaded branch,
-        # which meant a video whose audio failed to load never got a title,
-        # an artist, or an online lyrics search at all).
+        # Get artist/title for lyrics
         tagged_artist, tagged_title = self._read_tagged_title_artist(
             self.video_engine.video_path if self._is_video_mode and self.video_engine.video_path else file_path
         )
@@ -640,6 +695,7 @@ class MainWindow(QMainWindow):
         self.dashboard.title_label.setText(title or display_name)
         self.dashboard.artist_label.setText(artist or "")
 
+        # Update duration
         if self._audio_loaded:
             dm, ds = divmod(int(self.audio.duration), 60)
         else:
@@ -652,6 +708,7 @@ class MainWindow(QMainWindow):
             self._load_cover_art(file_path)
         self.new_cover_data = None
 
+        # Reset lyrics
         self.lyrics_engine.lyrics = []
         self.lyrics_engine.current_index = -1
         self.lyrics_engine.timing_offset = 0
@@ -661,37 +718,52 @@ class MainWindow(QMainWindow):
         self.video_widget.clear()
 
         self._song_finish_guard = False
+        
         if autoplay:
-            if self._is_video_mode:
-                self.video_engine.play()
-                self.content_stack.setCurrentIndex(1)
-            else:
-                self.content_stack.setCurrentIndex(0)
-            if self._audio_loaded:
-                self.audio.play()
-            self.timer.start()
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+            self._start_playback()
         else:
             self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
 
-        # Look for a local/embedded lyric file first, then fall back to an
-        # online search - the same flow for both audio and video now.
-        # Previously, video whose audio failed to load (_audio_loaded False)
-        # only checked for a sidecar .lrc/.txt file and never searched
-        # online at all, unlike audio - this is the parity fix so video
-        # subtitles get fetched automatically just like audio lyrics do.
+        # Look for lyrics
         lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
         if lrc_content and lrc_content.strip():
             self.lyrics_engine.load_from_string(lrc_content)
             self.statusbar.showMessage("Loaded lyrics")
             return
 
-        if autoplay:
+        if autoplay and self._is_video_mode:
+            # Start lyrics search for video
             self.dashboard.set_current_lyric("Searching lyrics online...")
             self.statusbar.showMessage(f"Searching lyrics for: {artist or '?'} - {title or display_name}...")
             self._start_lyrics_autofetch(file_path, artist, title)
+        elif autoplay and not self._is_video_mode:
+            self._start_lyrics_autofetch(file_path, artist, title)
         else:
             self._lyrics_pending_fetch = (file_path, artist, title)
+
+    def _start_playback(self):
+        """Start both audio and video with proper synchronization."""
+        if self._is_video_mode:
+            # Start video
+            self.video_engine.play()
+            self.content_stack.setCurrentIndex(1)
+            
+            # Start audio immediately if loaded, otherwise wait
+            if self._audio_loaded and self.audio.is_playing == False:
+                self.audio.play()
+                self._audio_started = True
+            
+            self.timer.start()
+            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+            self._video_started = True
+        else:
+            # Audio only
+            if self._audio_loaded:
+                self.audio.play()
+                self.content_stack.setCurrentIndex(0)
+                self.timer.start()
+                self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+                self._audio_started = True
 
     def show_lyrics_view(self):
         self.content_stack.setCurrentIndex(0)
@@ -819,22 +891,30 @@ class MainWindow(QMainWindow):
     def toggle_playback(self):
         if self._is_video_mode:
             if self.video_engine.is_playing:
+                # Pause
                 self.video_engine.pause()
                 if self._audio_loaded:
                     self.audio.pause()
                 self.timer.stop()
                 self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+                self._video_started = False
+                self._audio_started = False
             else:
+                # Resume
                 if self.seek_pending is not None:
                     if self._audio_loaded:
                         self.audio.seek(self.seek_pending)
                     self.video_engine.seek(self.seek_pending)
                     self.seek_pending = None
+                
                 self.video_engine.play()
                 if self._audio_loaded:
                     self.audio.play()
+                    self._audio_started = True
                 self.timer.start()
                 self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+                self._video_started = True
+                
                 if self._lyrics_pending_fetch:
                     file_path, artist, title = self._lyrics_pending_fetch
                     self._lyrics_pending_fetch = None
@@ -844,11 +924,15 @@ class MainWindow(QMainWindow):
                         self._start_lyrics_autofetch(file_path, artist, title)
             return
 
-        if not self.audio.file_path: self.open_file(); return
+        if not self.audio.file_path: 
+            self.open_file()
+            return
+        
         if self.audio.is_playing:
             self.audio.pause()
             self.timer.stop()
             self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+            self._audio_started = False
         else:
             if self.seek_pending is not None:
                 self.audio.seek(self.seek_pending)
@@ -861,6 +945,8 @@ class MainWindow(QMainWindow):
             self.timer.start()
             self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
             self.show_lyrics_view()
+            self._audio_started = True
+            
             if first_play and self._lyrics_pending_fetch:
                 file_path, artist, title = self._lyrics_pending_fetch
                 self._lyrics_pending_fetch = None
@@ -875,6 +961,8 @@ class MainWindow(QMainWindow):
         self.video_engine.stop()
         self._is_video_mode = False
         self._audio_loaded = False
+        self._video_started = False
+        self._audio_started = False
         self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.current_time.setText("00:00")
@@ -886,13 +974,24 @@ class MainWindow(QMainWindow):
     
     def skip_time(self, seconds):
         if self._is_video_mode:
+            # Get current position from audio (more accurate)
+            current_pos = self.audio.get_position() if self._audio_loaded else self.video_engine.get_position()
+            new_pos = max(0, current_pos + seconds)
+            
+            # Seek both
             if self._audio_loaded:
-                new_pos = self.audio.get_position() + seconds
                 self.audio.seek(new_pos)
-            new_pos = self.video_engine.get_position() + seconds
             self.video_engine.seek(new_pos)
+            
+            # If paused, update pending seek
+            if not self.video_engine.is_playing:
+                self.seek_pending = new_pos
         elif self.audio.file_path:
-            self.audio.seek(self.audio.get_position() + seconds)
+            new_pos = max(0, self.audio.get_position() + seconds)
+            self.audio.seek(new_pos)
+            if not self.audio.is_playing:
+                self.seek_pending = new_pos
+        
         if not self.timer.isActive():
             self.timer.start()
             self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
@@ -909,11 +1008,19 @@ class MainWindow(QMainWindow):
     
     def on_slider_released(self):
         if self.seek_pending is not None:
-            if self._is_video_mode and self.video_engine.is_playing:
+            # Seek both audio and video to the same position
+            if self._is_video_mode:
                 self.video_engine.seek(self.seek_pending)
-            if self._audio_loaded and self.audio.is_playing:
+                if self._audio_loaded:
+                    self.audio.seek(self.seek_pending)
+            elif self._audio_loaded:
                 self.audio.seek(self.seek_pending)
-            self.seek_pending = None
+            
+            # If paused, keep the position for when playback resumes
+            if not self.video_engine.is_playing and not self.audio.is_playing:
+                pass  # Keep self.seek_pending for resume
+            else:
+                self.seek_pending = None
     
     def change_volume(self, value):
         self.audio.set_volume(value / 100)
@@ -930,18 +1037,14 @@ class MainWindow(QMainWindow):
         self._on_song_finished()
 
     def _on_video_position_changed(self, position):
-        """Drive the on-video caption directly from each rendered frame's
-        timestamp - this is the tightest sync source available (it's
-        literally the position of the frame currently on screen), and is
-        what keeps captions from feeling detached from the video the way a
-        separate, slower UI timer would.
-        """
+        """Drive video captions from each rendered frame's timestamp."""
         if not self.lyrics_engine.has_lyrics():
             return
         current, idx = self.lyrics_engine.get_current_lyric(position * 1000)
         self.video_widget.update_lyrics(current if (current and idx >= 0) else "")
     
     def update_playback(self):
+        """Update UI during playback with proper sync."""
         if self._is_video_mode:
             if not self.video_engine.is_playing:
                 return
@@ -951,6 +1054,7 @@ class MainWindow(QMainWindow):
                 return
             pos = self.audio.get_position()
 
+        # Check if song finished
         if self._audio_loaded and not self.audio.is_busy() and pos > 0.2:
             self._on_song_finished()
             return
@@ -960,6 +1064,7 @@ class MainWindow(QMainWindow):
                 self._on_song_finished()
                 return
 
+        # Update position display
         pos_ms = pos * 1000
         m, s = divmod(int(pos), 60)
         duration = self.audio.duration if self._audio_loaded else (self.video_engine.duration if self._is_video_mode else 0)
@@ -972,6 +1077,7 @@ class MainWindow(QMainWindow):
             self.dashboard.progress_slider.setValue(int((pos / duration) * 1000))
             self.dashboard.progress_slider.blockSignals(False)
 
+        # Update lyrics
         current_text, prev_text, nxt_text = "", "", ""
 
         if self.lyrics_engine.has_lyrics():
@@ -981,11 +1087,6 @@ class MainWindow(QMainWindow):
                 prev_text = self.lyrics_engine.get_previous(idx) or ""
                 nxt_text = self.lyrics_engine.get_next(idx) or ""
 
-                # Video captions are driven separately by
-                # _on_video_position_changed, right off each rendered
-                # frame's own timestamp - a single caption line, like
-                # standard video subtitles, updated at video frame rate
-                # rather than this slower UI timer.
                 if not self._is_video_mode:
                     self.dashboard.animate_lyrics(current_text, prev_text, nxt_text)
                     

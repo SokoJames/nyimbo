@@ -24,10 +24,19 @@ class FloatingLyrics(QWidget):
         self.setWindowTitle("Nyimbo")
         self.setMinimumSize(300, 60)
         self.resize(600, 100)
+        # NOTE: Qt.Tool was removed. Tool windows are treated by the window
+        # manager as transient children of the parent window, so when the
+        # main window is minimized the WM also minimizes the floating
+        # widget - and WindowStaysOnTopHint cannot override an explicit
+        # WindowMinimized state. This only manifests in the packaged build
+        # because the WM ordering / timing differs from running from source.
+        # Qt.Window makes this a proper top-level peer; WindowDoesNotAcceptFocus
+        # preserves the "don't steal keyboard focus" behaviour that Tool gave us.
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool
+            Qt.WindowType.Window |
+            Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -48,6 +57,31 @@ class FloatingLyrics(QWidget):
         self._apply_text_style(dark_text=False)
 
         layout.addWidget(self.lyrics_label)
+
+    # ---------- lifecycle ----------
+
+    def showEvent(self, event):
+        """Some WMs re-minimize Tool-style top-level windows whenever the
+        parent window is minimized, even after .show() is called. Force
+        the window out of the minimized state every time it becomes
+        visible so it actually renders in the packaged build."""
+        super().showEvent(event)
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        self.raise_()
+
+    def _force_show_unminimized(self):
+        """Public helper - call this after MainWindow.showMinimized() from
+        a QTimer.singleShot(0, ...) so the WM has processed the parent's
+        minimize before we try to re-show the widget."""
+        self.show()
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        self.raise_()
 
     # ---------- text styling ----------
 
@@ -96,7 +130,14 @@ class FloatingLyrics(QWidget):
         geo = self.geometry()
         # grabWindow(0, ...) grabs the composited desktop; since our own
         # background is fully transparent, this samples what's underneath.
-        pixmap = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
+        # NOTE: this only works under X11/XWayland. On native Wayland this
+        # call returns a null pixmap and we simply no-op below, which is
+        # why launching the app with QT_QPA_PLATFORM=xcb (see build.sh) is
+        # required for this feature to function at all.
+        try:
+            pixmap = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
+        except Exception:
+            return
         if pixmap.isNull():
             return
 
@@ -110,9 +151,6 @@ class FloatingLyrics(QWidget):
         for y in range(small.height()):
             for x in range(small.width()):
                 pixel = small.pixelColor(x, y)
-                # Skip near-transparent samples where possible; QImage from
-                # grabWindow is opaque (desktop composite), so this is just
-                # a straightforward luminance average.
                 r, g, b = pixel.red(), pixel.green(), pixel.blue()
                 luminance = 0.299 * r + 0.587 * g + 0.114 * b
                 total_luminance += luminance
