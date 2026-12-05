@@ -2,7 +2,7 @@ import os
 import re
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QListWidget, QListWidgetItem, QMenu, QFileDialog
+    QListWidget, QListWidgetItem, QMenu, QFileDialog, QMessageBox
 )
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QFont, QIcon, QPixmap
@@ -14,8 +14,9 @@ from mutagen.mp4 import MP4
 
 
 class PlaylistPanel:
-    AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma', '.mp4', '.avi', '.mkv', '.mov', '.webm')
+    AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.flac', '.m4a', '.wma')
     VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mkv', '.mov', '.webm', '.flv', '.wmv')
+    MEDIA_EXTENSIONS = AUDIO_EXTENSIONS + VIDEO_EXTENSIONS
     IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp')
     COVER_NAMES = ('cover', 'folder', 'album', 'front')
 
@@ -35,6 +36,8 @@ class PlaylistPanel:
         self.frame.setMaximumWidth(350)
 
         self._renaming_item = None
+        self._next_album_id = 0
+        self._playing_path = None
         self._setup()
 
     def _setup(self):
@@ -68,6 +71,8 @@ class PlaylistPanel:
         self.list_widget.setObjectName("playlistWidget")
         self.list_widget.setIconSize(QSize(48, 48))
         self.list_widget.setSpacing(2)
+        self.list_widget.setMouseTracking(False)
+        self.list_widget.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, False)
         
         self.list_widget.itemDoubleClicked.connect(self._item_double_clicked)
         self.list_widget.itemChanged.connect(self._on_item_changed)
@@ -277,16 +282,26 @@ class PlaylistPanel:
             event.ignore()
             return
 
+        errors = []
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if not path:
                 continue
-            if os.path.isdir(path):
-                self.add_album(path)
-            elif path.lower().endswith(self.AUDIO_EXTENSIONS):
-                self.add_item(path)
+            try:
+                if os.path.isdir(path):
+                    self.add_album(path)
+                elif path.lower().endswith(self.MEDIA_EXTENSIONS):
+                    self.add_item(path)
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
 
         event.acceptProposedAction()
+        if errors:
+            QMessageBox.warning(
+                self.parent,
+                "Could not add dropped media",
+                "Some dropped items could not be added:\n\n" + "\n".join(errors),
+            )
 
     # ---------- adding content ----------
 
@@ -367,7 +382,9 @@ class PlaylistPanel:
                         cover_path = temp_cover.name
                         break
 
+        self._next_album_id += 1
         album = {
+            'id': self._next_album_id,
             'name': album_name,
             'path': folder_path,
             'cover': cover_path,
@@ -450,6 +467,8 @@ class PlaylistPanel:
 
     def _expand_album(self, item):
         album = item.data(self.ALBUM_ROLE)
+        if not album or album['expanded']:
+            return
         row = self.list_widget.row(item)
 
         for i, song_path in enumerate(album['songs']):
@@ -462,7 +481,7 @@ class PlaylistPanel:
             song_item = QListWidgetItem("      " + display_title)
             song_item.setData(self.TYPE_ROLE, 'song')
             song_item.setData(self.PATH_ROLE, song_path)
-            song_item.setData(self.ALBUM_REF_ROLE, album)
+            song_item.setData(self.ALBUM_REF_ROLE, album['id'])
             song_item.setData(self.TITLE_ROLE, display_title)
             song_item.setData(self.IS_VIDEO_ROLE, is_video)
             
@@ -474,9 +493,19 @@ class PlaylistPanel:
         album['expanded'] = True
         item.setData(self.ALBUM_ROLE, album)
         self._update_album_item_text(item)
+        if self._playing_path in album['songs']:
+            for song_row in range(row + 1, row + 1 + len(album['songs'])):
+                song_item = self.list_widget.item(song_row)
+                if song_item.data(self.PATH_ROLE) == self._playing_path:
+                    self.list_widget.setCurrentItem(song_item)
+                    self.list_widget.scrollToItem(song_item)
+                    break
 
     def _collapse_album(self, item):
         album = item.data(self.ALBUM_ROLE)
+        if not album or not album['expanded']:
+            return
+        was_playing_from_album = self._playing_path in album['songs']
         row = self.list_widget.row(item)
         for _ in range(len(album['songs'])):
             self.list_widget.takeItem(row + 1)
@@ -484,6 +513,34 @@ class PlaylistPanel:
         album['expanded'] = False
         item.setData(self.ALBUM_ROLE, album)
         self._update_album_item_text(item)
+        if was_playing_from_album:
+            self.list_widget.setCurrentItem(item)
+
+    def set_playing_path(self, file_path):
+        """Select and reveal the playlist row for the currently playing file."""
+        self._playing_path = file_path
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            item_type = item.data(self.TYPE_ROLE)
+            if item_type in ('single', 'song'):
+                if item.data(self.PATH_ROLE) == file_path:
+                    self.list_widget.setCurrentItem(item)
+                    self.list_widget.scrollToItem(item)
+                    return
+            elif item_type == 'album':
+                album = item.data(self.ALBUM_ROLE)
+                if album and file_path in album['songs']:
+                    if not album['expanded']:
+                        self._expand_album(item)
+                    for song_row in range(row + 1, self.list_widget.count()):
+                        song_item = self.list_widget.item(song_row)
+                        if (
+                            song_item.data(self.ALBUM_REF_ROLE) == album['id']
+                            and song_item.data(self.PATH_ROLE) == file_path
+                        ):
+                            self.list_widget.setCurrentItem(song_item)
+                            self.list_widget.scrollToItem(song_item)
+                            return
 
     def _update_album_item_text(self, item):
         album = item.data(self.ALBUM_ROLE)
@@ -494,10 +551,15 @@ class PlaylistPanel:
         song_word = "song" if count == 1 else "songs"
         item.setText(f"{arrow}  {album['name']}  ({count} {song_word})")
 
-    def _find_album_header(self, album):
+    def _find_album_header(self, album_id):
         for i in range(self.list_widget.count()):
             it = self.list_widget.item(i)
-            if it.data(self.TYPE_ROLE) == 'album' and it.data(self.ALBUM_ROLE) is album:
+            header_album = it.data(self.ALBUM_ROLE)
+            if (
+                it.data(self.TYPE_ROLE) == 'album'
+                and header_album
+                and header_album['id'] == album_id
+            ):
                 return it
         return None
 
@@ -594,17 +656,18 @@ class PlaylistPanel:
         self.parent.on_playlist_changed()
 
     def _remove_song_from_album(self, item):
-        album = item.data(self.ALBUM_REF_ROLE)
+        album_id = item.data(self.ALBUM_REF_ROLE)
         song_path = item.data(self.PATH_ROLE)
 
         row = self.list_widget.row(item)
         self.list_widget.takeItem(row)
 
-        if album and song_path in album['songs']:
-            album['songs'].remove(song_path)
-
-        header_item = self._find_album_header(album) if album else None
+        header_item = self._find_album_header(album_id)
         if header_item:
+            album = header_item.data(self.ALBUM_ROLE)
+            if song_path in album['songs']:
+                album['songs'].remove(song_path)
+            header_item.setData(self.ALBUM_ROLE, album)
             self._update_album_item_text(header_item)
 
         self.parent.on_playlist_changed()

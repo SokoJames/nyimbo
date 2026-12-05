@@ -44,9 +44,9 @@ class MainWindow(QMainWindow):
         self.current_cover_data = None
         self.repeat_mode = 0
         self.shuffle_mode = False
-        self._floating_lyrics_enabled = False
         self.seek_pending = None
         self._lyrics_worker = None
+        self._lyrics_workers = set()
         self._lyrics_pending_fetch = None
         self._song_finish_guard = False
         self._shuffle_bag = []
@@ -181,16 +181,6 @@ class MainWindow(QMainWindow):
         self.theme_action.triggered.connect(self.toggle_theme)
         view_menu.addAction(self.theme_action)
         
-        view_menu.addSeparator()
-        
-        float_action = QAction("Floating Lyrics", view_menu)
-        float_action.setShortcut("Ctrl+F")
-        float_action.setCheckable(True)
-        float_action.setToolTip("Show lyrics in a floating overlay on top of other windows")
-        float_action.triggered.connect(self.toggle_floating_lyrics)
-        view_menu.addAction(float_action)
-        self.float_action = float_action
-        
         help_menu = menubar.addMenu("Help")
         
         about_action = QAction(QIcon(resource_path("assets/icons/about.png")), "About", help_menu)
@@ -206,49 +196,31 @@ class MainWindow(QMainWindow):
         self.about_page.apply_theme()
         self.content_stack.setCurrentIndex(3)
     
-    def toggle_floating_lyrics(self, checked=False):
-        self._floating_lyrics_enabled = checked
-        self._sync_floating_lyrics_visibility()
-
     def _sync_floating_lyrics_visibility(self):
-        """Show or hide the floating lyrics widget based on the user's
-        menu toggle. The widget is a top-level window that stays on top
-        of everything regardless of whether the main window is minimized,
-        matching the normal meaning of a 'floating overlay'."""
-        enabled = getattr(self, "_floating_lyrics_enabled", False)
-        print(f"[floating-lyrics-debug] enabled={enabled} "
-              f"mainWindowVisible={self.isVisible()} "
-              f"mainWindowMinimized={self.isMinimized()} "
-              f"floatVisible={self.floating_lyrics.isVisible()} "
-              f"floatMinimized={self.floating_lyrics.isMinimized()}", flush=True)
-        if enabled:
-            # Show as a real top-level overlay. Bring it forward and clear
-            # any stale minimized state the WM might have applied.
-            self.floating_lyrics.show()
-            self.floating_lyrics.setWindowState(
-                (self.floating_lyrics.windowState()
-                 & ~Qt.WindowState.WindowMinimized)
-                | Qt.WindowState.WindowActive
-            )
-            self.floating_lyrics.raise_()
+        """Show floating lyrics only while the main window is minimized."""
+        if self.isMinimized():
+            if not self.floating_lyrics.isVisible():
+                self.floating_lyrics._force_show_unminimized()
+            else:
+                self.floating_lyrics.raise_()
         else:
             self.floating_lyrics.hide()
 
     def changeEvent(self, event):
-        if event.type() == event.Type.WindowStateChange:
-            self._sync_floating_lyrics_visibility()
         super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange:
+            QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
 
     def hideEvent(self, event):
         # Fallback trigger: on some WMs minimizing under XWayland fires a
         # hide/unmap without ever flipping WindowStateChange the way Qt
         # expects, so we also re-check visibility here.
-        self._sync_floating_lyrics_visibility()
         super().hideEvent(event)
+        QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
 
     def showEvent(self, event):
-        self._sync_floating_lyrics_visibility()
         super().showEvent(event)
+        QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
     
     def apply_theme(self):
         theme_name = "Dark" if self.dark_mode else "Light"
@@ -278,8 +250,9 @@ class MainWindow(QMainWindow):
             #playlistHeader {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
             #playlistWidget {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; font-size: 12px; }}
             #playlistWidget::item {{ padding: 10px 12px; border-bottom: 1px solid {border}; }}
+            #playlistWidget::item:hover {{ background-color: {sidebar_bg}; color: {text}; }}
             #playlistWidget::item:selected {{ background-color: {hover}; color: {text}; }}
-            #playlistWidget::item:hover {{ background-color: {hover}; }}
+            #playlistWidget::item:selected:hover {{ background-color: {hover}; color: {text}; }}
             #rightPanel {{ background-color: {bg}; }}
             #songInfo {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
             #lyricsScroll {{ background-color: {scroll_bg}; border: none; }}
@@ -576,7 +549,7 @@ class MainWindow(QMainWindow):
         )
         for fp in file_paths:
             self.playlist_panel.add_item(fp)
-        if file_paths and not self.audio.file_path:
+        if file_paths:
             self.load_audio(file_paths[0])
     
     def open_video_file(self):
@@ -586,8 +559,7 @@ class MainWindow(QMainWindow):
         )
         if file_path:
             self.playlist_panel.add_item(file_path)
-            if not self.audio.file_path:
-                self.load_audio(file_path)
+            self.load_audio(file_path)
     
     def open_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder", "", QFileDialog.Option.ShowDirsOnly)
@@ -685,6 +657,8 @@ class MainWindow(QMainWindow):
                 return
             self.video_engine.set_external_clock(self.audio.get_position)
 
+        self.playlist_panel.set_playing_path(file_path)
+
         # Get artist/title for lyrics
         tagged_artist, tagged_title = self._read_tagged_title_artist(
             self.video_engine.video_path if self._is_video_mode and self.video_engine.video_path else file_path
@@ -769,23 +743,51 @@ class MainWindow(QMainWindow):
         self.content_stack.setCurrentIndex(0)
 
     def _start_lyrics_autofetch(self, file_path, artist, title):
-        self._lyrics_worker = LyricsFetchWorker(self.lyrics_engine, file_path, artist, title)
-        self._lyrics_worker.finished.connect(self._on_lyrics_autofetch_finished)
-        self._lyrics_worker.start()
+        self._start_lyrics_worker(file_path, artist, title)
+
+    def _start_lyrics_worker(self, file_path, artist, title, manual=False):
+        self._cancel_lyrics_fetch()
+        worker = LyricsFetchWorker(
+            self.lyrics_engine, file_path, artist, title, manual=manual
+        )
+        self._lyrics_worker = worker
+        self._lyrics_workers.add(worker)
+        worker.finished.connect(self._on_lyrics_worker_finished)
+        worker.start()
 
     def _cancel_lyrics_fetch(self):
         worker = self._lyrics_worker
-        if worker is not None and worker.isRunning():
-            try:
-                worker.finished.disconnect()
-            except TypeError:
-                pass
-            worker.quit()
-            worker.wait(200)
+        if worker is not None:
+            worker.requestInterruption()
         self._lyrics_worker = None
 
-    def _on_lyrics_autofetch_finished(self, file_path, content, artist, title):
+    def _on_lyrics_worker_finished(self):
+        worker = self.sender()
+        if not isinstance(worker, LyricsFetchWorker):
+            return
+        self._lyrics_workers.discard(worker)
+        if worker is not self._lyrics_worker:
+            worker.deleteLater()
+            return
         self._lyrics_worker = None
+        if worker.file_path != self._current_media_path:
+            worker.deleteLater()
+            return
+        if worker.error is not None:
+            error = f"Lyrics search failed: {worker.error}"
+            self.statusbar.showMessage(error)
+            self.dashboard.set_current_lyric(error)
+        elif worker.manual:
+            self._on_manual_lyrics_fetch_finished(
+                worker.file_path, worker.content, worker.artist, worker.title
+            )
+        else:
+            self._on_lyrics_autofetch_finished(
+                worker.file_path, worker.content, worker.artist, worker.title
+            )
+        worker.deleteLater()
+
+    def _on_lyrics_autofetch_finished(self, file_path, content, artist, title):
         if file_path != self._current_media_path:
             return
         if content and content.strip():
@@ -819,13 +821,9 @@ class MainWindow(QMainWindow):
             self.dashboard.set_current_lyric("No lyrics loaded")
 
     def _start_manual_lyrics_fetch(self, file_path, artist, title):
-        self._cancel_lyrics_fetch()
-        self._lyrics_worker = LyricsFetchWorker(self.lyrics_engine, file_path, artist, title)
-        self._lyrics_worker.finished.connect(self._on_manual_lyrics_fetch_finished)
-        self._lyrics_worker.start()
+        self._start_lyrics_worker(file_path, artist, title, manual=True)
 
     def _on_manual_lyrics_fetch_finished(self, file_path, content, artist, title):
-        self._lyrics_worker = None
         if file_path != self._current_media_path:
             return
         if content and content.strip():
@@ -1259,6 +1257,9 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.video_engine.cleanup()
         self._cancel_lyrics_fetch()
+        for worker in tuple(self._lyrics_workers):
+            worker.requestInterruption()
+            worker.wait()
         self.audio.cleanup()
         event.accept()
 
@@ -1282,7 +1283,6 @@ class MainWindow(QMainWindow):
         self.settings.setValue("playback/shuffle_mode", self.shuffle_mode)
         self.settings.setValue("ui/dark_mode", self.dark_mode)
         self.settings.setValue("ui/geometry", self.saveGeometry())
-        self.settings.setValue("ui/floating_lyrics_enabled", self._floating_lyrics_enabled)
 
     def _restore_session(self):
         paths = self.settings.value("playlist/paths", [])
@@ -1301,8 +1301,6 @@ class MainWindow(QMainWindow):
         self.shuffle_mode = self.settings.value("playback/shuffle_mode", False, type=bool)
         self.header.shuffle_btn.setToolTip(f"Shuffle: {'On' if self.shuffle_mode else 'Off'}")
         self.dark_mode = self.settings.value("ui/dark_mode", False, type=bool)
-        self._floating_lyrics_enabled = self.settings.value("ui/floating_lyrics_enabled", False, type=bool)
-        self.float_action.setChecked(self._floating_lyrics_enabled)
         geometry = self.settings.value("ui/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)

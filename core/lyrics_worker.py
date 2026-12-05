@@ -1,4 +1,4 @@
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread
 
 
 class LyricsFetchWorker(QThread):
@@ -8,15 +8,20 @@ class LyricsFetchWorker(QThread):
     the whole history of a session), and is discarded once consumed - kept
     deliberately lightweight/short-lived for memory efficiency.
     """
-    finished = pyqtSignal(str, object, str, str)  # file_path, content_or_None, artist, title
-
-    def __init__(self, lyrics_engine, file_path: str, artist: str, title: str):
+    def __init__(self, lyrics_engine, file_path: str, artist: str, title: str, manual: bool = False):
         super().__init__()
         self.lyrics_engine = lyrics_engine
         self.file_path = file_path
         self.artist = artist
         self.title = title
+        self.manual = manual
+        self.content = None
+        self.error = None
 
     def run(self):
-        content = self.lyrics_engine.download_lrc(self.file_path, self.artist, self.title)
-        self.finished.emit(self.file_path, content, self.artist, self.title)
+        try:
+            self.content = self.lyrics_engine.download_lrc(
+                self.file_path, self.artist, self.title
+            )
+        except Exception as exc:
+            self.error = exc

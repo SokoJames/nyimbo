@@ -1,41 +1,72 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QApplication
-from PyQt6.QtCore import Qt, QTimer, QRect
-from PyQt6.QtGui import QFont, QGuiApplication
+from PyQt6.QtCore import Qt, QRect
+from PyQt6.QtGui import (
+    QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen
+)
+
+
+class OutlinedLabel(QLabel):
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        rect = self.contentsRect()
+        metrics = QFontMetrics(self.font())
+        lines = []
+        for paragraph in text.splitlines() or [""]:
+            words = paragraph.split()
+            if not words:
+                lines.append("")
+                continue
+            line = words[0]
+            for word in words[1:]:
+                candidate = f"{line} {word}"
+                if metrics.horizontalAdvance(candidate) <= rect.width():
+                    line = candidate
+                else:
+                    lines.append(line)
+                    line = word
+            lines.append(line)
+
+        line_height = metrics.lineSpacing()
+        baseline = rect.top() + (rect.height() - len(lines) * line_height) / 2 + metrics.ascent()
+        outline = QPen(
+            QColor(0, 0, 0),
+            1.5,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        for line in lines:
+            path = QPainterPath()
+            x = rect.left() + (rect.width() - metrics.horizontalAdvance(line)) / 2
+            path.addText(x, baseline, self.font(), line)
+            painter.strokePath(path, outline)
+            painter.fillPath(path, QColor(255, 255, 255))
+            baseline += line_height
 
 
 class FloatingLyrics(QWidget):
     def __init__(self, parent=None):
-        super().__init__(None)
+        super().__init__(parent)
         self.parent = parent
         self.drag_pos = None
-        self._current_is_dark_text = False  # tracks current text color mode
         self._locked_center = None  # anchor point that stays fixed across resizes
         self.setup_ui()
         self.hide()
-
-        # Timer that periodically samples what's behind the widget and
-        # switches text color between white/black for readability.
-        self.bg_timer = QTimer(self)
-        self.bg_timer.setInterval(500)  # check twice a second
-        self.bg_timer.timeout.connect(self._update_text_color_for_background)
-        self.bg_timer.start()
 
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")
         self.setMinimumSize(300, 60)
         self.resize(600, 100)
-        # NOTE: Qt.Tool was removed. Tool windows are treated by the window
-        # manager as transient children of the parent window, so when the
-        # main window is minimized the WM also minimizes the floating
-        # widget - and WindowStaysOnTopHint cannot override an explicit
-        # WindowMinimized state. This only manifests in the packaged build
-        # because the WM ordering / timing differs from running from source.
-        # Qt.Window makes this a proper top-level peer; WindowDoesNotAcceptFocus
-        # preserves the "don't steal keyboard focus" behaviour that Tool gave us.
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Window |
+            Qt.WindowType.Tool |
             Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -46,15 +77,12 @@ class FloatingLyrics(QWidget):
         layout.setSpacing(0)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.lyrics_label = QLabel("")
-        self.lyrics_label.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
+        self.lyrics_label = OutlinedLabel("")
+        self.lyrics_label.setFont(QFont("Segoe UI", 24, QFont.Weight.Bold))
         self.lyrics_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lyrics_label.setWordWrap(True)
         self.lyrics_label.setMinimumHeight(50)
-
-        # Text-shadow keeps the label legible on any background while the
-        # color itself still adapts (white text / black text) below.
-        self._apply_text_style(dark_text=False)
+        self.lyrics_label.setStyleSheet("background: transparent;")
 
         layout.addWidget(self.lyrics_label)
 
@@ -82,88 +110,6 @@ class FloatingLyrics(QWidget):
             | Qt.WindowState.WindowActive
         )
         self.raise_()
-
-    # ---------- text styling ----------
-
-    def _apply_text_style(self, dark_text: bool):
-        """Switch label color, adding an outline-ish shadow so it stays
-        readable even mid-transition or on busy backgrounds."""
-        if dark_text:
-            color = "black"
-            shadow = "rgba(255, 255, 255, 180)"
-        else:
-            color = "white"
-            shadow = "rgba(0, 0, 0, 180)"
-
-        self.lyrics_label.setStyleSheet(f"""
-            QLabel {{
-                color: {color};
-                background: transparent;
-            }}
-        """)
-
-        # A simple text-shadow via rich text isn't supported by QLabel's
-        # stylesheet text-shadow property reliably, so we fake an outline
-        # using QGraphicsDropShadowEffect instead.
-        from PyQt6.QtWidgets import QGraphicsDropShadowEffect
-        from PyQt6.QtGui import QColor
-        effect = QGraphicsDropShadowEffect(self.lyrics_label)
-        effect.setBlurRadius(6)
-        effect.setOffset(0, 0)
-        effect.setColor(QColor(shadow))
-        self.lyrics_label.setGraphicsEffect(effect)
-
-        self._current_is_dark_text = dark_text
-
-    def _update_text_color_for_background(self):
-        """Grab the screen pixels currently behind this widget and decide
-        whether black or white text reads better on top of them."""
-        if not self.isVisible():
-            return
-
-        screen = QGuiApplication.screenAt(self.geometry().center())
-        if screen is None:
-            screen = QApplication.primaryScreen()
-        if screen is None:
-            return
-
-        geo = self.geometry()
-        # grabWindow(0, ...) grabs the composited desktop; since our own
-        # background is fully transparent, this samples what's underneath.
-        # NOTE: this only works under X11/XWayland. On native Wayland this
-        # call returns a null pixmap and we simply no-op below, which is
-        # why launching the app with QT_QPA_PLATFORM=xcb (see build.sh) is
-        # required for this feature to function at all.
-        try:
-            pixmap = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
-        except Exception:
-            return
-        if pixmap.isNull():
-            return
-
-        image = pixmap.toImage()
-        # Downscale for a fast average-brightness estimate.
-        small = image.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio,
-                              Qt.TransformationMode.FastTransformation)
-
-        total_luminance = 0
-        count = 0
-        for y in range(small.height()):
-            for x in range(small.width()):
-                pixel = small.pixelColor(x, y)
-                r, g, b = pixel.red(), pixel.green(), pixel.blue()
-                luminance = 0.299 * r + 0.587 * g + 0.114 * b
-                total_luminance += luminance
-                count += 1
-
-        if count == 0:
-            return
-
-        avg_luminance = total_luminance / count
-        should_be_dark = avg_luminance > 180  # bright/white-ish background
-
-        if should_be_dark != self._current_is_dark_text:
-            self._apply_text_style(dark_text=should_be_dark)
 
     # ---------- lyrics updates ----------
 
