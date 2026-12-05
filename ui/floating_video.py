@@ -1,0 +1,93 @@
+from PyQt6.QtWidgets import QDialog, QVBoxLayout, QApplication
+from PyQt6.QtCore import Qt, QPoint, QSize, pyqtSignal
+
+
+class FloatingVideoWindow(QDialog):
+    closed = pyqtSignal()
+    return_requested = pyqtSignal()
+    fullscreen_changed = pyqtSignal(bool)
+
+    def __init__(self, video_widget, owner):
+        super().__init__(
+            owner,
+            Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setWindowTitle("Nyimbo")
+        self.setMinimumSize(120, 68)
+        self.resize(400, 225)
+        self.return_to_main_after_fullscreen = False
+        self._video_size = QSize(video_widget.video_size)
+        video_widget.video_size_changed.connect(self._fit_to_video_size)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(video_widget)
+        if self._video_size.width() > 0 and self._video_size.height() > 0:
+            self._fit_to_video_size(self._video_size)
+        else:
+            self._fit_to_video_size(QSize(16, 9))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._force_show_unminimized()
+
+    def _force_show_unminimized(self):
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        self.raise_()
+
+    def _fit_to_video_size(self, video_size):
+        self._video_size = QSize(video_size)
+        if (
+            self.isFullScreen()
+            or self._video_size.width() <= 0
+            or self._video_size.height() <= 0
+        ):
+            return
+
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        max_width = max(1, int(available.width() * 0.4))
+        max_height = max(1, int(available.height() * 0.4))
+        scale = min(
+            400 / self._video_size.width(),
+            225 / self._video_size.height(),
+            max_width / self._video_size.width(),
+            max_height / self._video_size.height(),
+        )
+        size = QSize(
+            round(self._video_size.width() * scale),
+            round(self._video_size.height() * scale),
+        )
+        self.resize(size)
+        frame = self.frameGeometry()
+        frame.moveBottomRight(available.bottomRight() - QPoint(24, 24))
+        self.move(frame.topLeft())
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self._fit_to_video_size(self._video_size)
+            self.fullscreen_changed.emit(False)
+        else:
+            self.showFullScreen()
+            self.fullscreen_changed.emit(True)
+        self.raise_()
+        self.activateWindow()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if self.isFullScreen():
+                self.toggle_fullscreen()
+            else:
+                self.return_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.closed.emit()
+        super().closeEvent(event)

@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QToolBar, QToolButton, QLabel, QSlider, QSizePolicy, QFileDialog, QMessageBox
+from PyQt6.QtWidgets import QToolBar, QToolButton, QLabel, QSlider, QFileDialog, QMessageBox
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QFont, QIcon, QPixmap
 from core.utils import resource_path
@@ -84,27 +84,13 @@ class HeaderToolbar:
         self.volume_slider.setFixedWidth(80)
         self.toolbar.addWidget(self.volume_slider)
         
-        # Font Size
-        self.font_btn = QToolButton()
-        self.font_btn.setIcon(QIcon(resource_path("assets/icons/preferences-desktop-font-2.png")))
-        self.font_btn.setText("Font")
-        self.font_btn.setToolTip("Change lyrics font size")
-        self.font_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        from PyQt6.QtWidgets import QMenu
-        font_menu = QMenu(self.font_btn)
-        for size in ["18", "20", "22", "24", "28", "32", "36"]:
-            action = font_menu.addAction(f"{size} pt")
-            action.triggered.connect(lambda checked, s=size: self.parent.change_font_size(int(s)))
-        self.font_btn.setMenu(font_menu)
-        self.toolbar.addWidget(self.font_btn)
-        
         # View Lyrics
         self.view_lyrics_btn = QToolButton()
         self.view_lyrics_btn.setText("Lyrics")
         self.view_lyrics_btn.setIcon(QIcon(resource_path("assets/icons/view.png")))
         self.view_lyrics_btn.clicked.connect(self.parent.show_lyrics_view)
         self.toolbar.addWidget(self.view_lyrics_btn)
-        
+
         # View Info
         self.view_info_btn = QToolButton()
         self.view_info_btn.setText("Info")

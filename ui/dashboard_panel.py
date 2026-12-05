@@ -1,12 +1,27 @@
+import html
+import re
+
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
-    QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider
+    QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider,
+    QToolButton
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QFont, QPixmap, QMouseEvent
 from core.utils import resource_path
 from ui.lyric_animator import LyricAnimator
+from ui.video_widget import outlined_icon
+
+
+class ResponsiveLyricsPage(QWidget):
+    def __init__(self, resize_callback):
+        super().__init__()
+        self._resize_callback = resize_callback
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._resize_callback()
 
 
 class ClickableSlider(QSlider):
@@ -55,8 +70,15 @@ class DashboardPanel:
         self.parent = parent
         self.frame = QFrame()
         self.frame.setObjectName("rightPanel")
+        self._manual_lyric_font_size = False
+        self._last_word_display = None
         
         self._setup()
+
+    def apply_theme(self, theme):
+        self.timing_edit_button.setIcon(
+            outlined_icon("edit", "#ffffff", "#000000")
+        )
     
     def _setup(self):
         layout = QVBoxLayout(self.frame)
@@ -99,7 +121,7 @@ class DashboardPanel:
         self.stack = QStackedWidget()
         
         # Page 0: Lyrics
-        self.lyrics_page = QWidget()
+        self.lyrics_page = ResponsiveLyricsPage(self._update_automatic_lyric_font_size)
         self.lyrics_page.setObjectName("lyricsPage")
         self._setup_lyrics_page()
         self.stack.addWidget(self.lyrics_page)
@@ -154,6 +176,29 @@ class DashboardPanel:
         lc_layout.setContentsMargins(40, 20, 40, 20)
         lc_layout.setSpacing(10)
         lc_layout.addStretch()
+
+        self.empty_state_widget = QWidget(content)
+        empty_layout = QVBoxLayout(self.empty_state_widget)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_logo = QLabel()
+        self.empty_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo = QPixmap(resource_path("assets/icons/logo.png"))
+        if not logo.isNull():
+            self.empty_logo.setPixmap(
+                logo.scaled(
+                    180,
+                    90,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        self.empty_message = QLabel("Ready to play")
+        self.empty_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self.empty_logo)
+        empty_layout.addWidget(self.empty_message)
+        self.empty_state_widget.setVisible(True)
+        lc_layout.addWidget(self.empty_state_widget, 1)
         
         self.prev_lyric = QLabel("")
         self.prev_lyric.setFont(QFont("Segoe UI", 11))
@@ -167,7 +212,40 @@ class DashboardPanel:
         self.current_lyric.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.current_lyric.setWordWrap(True)
         self.current_lyric.setMinimumHeight(80)
-        lc_layout.addWidget(self.current_lyric)
+        current_row = QHBoxLayout()
+        current_row.setContentsMargins(0, 0, 0, 0)
+        current_row.setSpacing(0)
+        current_row.addSpacing(34)
+        current_row.addWidget(self.current_lyric, 1)
+
+        self.timing_edit_button = QToolButton()
+        self.timing_edit_button.setObjectName("lyricsResyncButton")
+        self.timing_edit_button.setIcon(
+            outlined_icon("edit", "#ffffff", "#000000")
+        )
+        self.timing_edit_button.setIconSize(QSize(26, 26))
+        self.timing_edit_button.setToolTip("Re-sync lyrics")
+        self.timing_edit_button.setAccessibleName("Re-sync lyrics")
+        self.timing_edit_button.setFixedSize(34, 34)
+        self.timing_edit_button.clicked.connect(
+            lambda: self.parent.upload_and_sync_lyrics()
+        )
+        self.timing_edit_button.setVisible(False)
+        self.timing_edit_slot = QWidget()
+        self.timing_edit_slot.setFixedSize(34, 34)
+        edit_slot_layout = QHBoxLayout(self.timing_edit_slot)
+        edit_slot_layout.setContentsMargins(0, 0, 0, 0)
+        edit_slot_layout.addWidget(self.timing_edit_button)
+        current_row.addWidget(self.timing_edit_slot)
+        lc_layout.addLayout(current_row)
+
+        self.upload_sync_button = QPushButton("Upload & Sync Lyrics")
+        self.upload_sync_button.setObjectName("uploadSyncLyricsButton")
+        self.upload_sync_button.clicked.connect(
+            lambda: self.parent.upload_and_sync_lyrics()
+        )
+        self.upload_sync_button.setVisible(False)
+        lc_layout.addWidget(self.upload_sync_button, alignment=Qt.AlignmentFlag.AlignHCenter)
         
         self.next_lyric = QLabel("")
         self.next_lyric.setFont(QFont("Segoe UI", 11))
@@ -175,6 +253,11 @@ class DashboardPanel:
         self.next_lyric.setWordWrap(True)
         self.next_lyric.setMaximumHeight(25)
         lc_layout.addWidget(self.next_lyric)
+        self.prev_lyric.hide()
+        self.current_lyric.hide()
+        self.next_lyric.hide()
+        self.timing_edit_slot.hide()
+        self.upload_sync_button.hide()
         
         lc_layout.addStretch()
         scroll.setWidget(content)
@@ -190,17 +273,81 @@ class DashboardPanel:
         """
         Sets the current lyric on the dashboard immediately, safely bypassing animations.
         """
+        self._last_word_display = None
         if hasattr(self, "_current_animator") and self._current_animator is not None:
             try:
                 self._current_animator.set_text(text, animate=False)
             except Exception:
                 pass
 
+        if text:
+            self.empty_state_widget.hide()
+            self.prev_lyric.show()
+            self.current_lyric.show()
+            self.next_lyric.show()
+            self.timing_edit_slot.show()
         # Direct label backup update
         if hasattr(self, "lyric_label") and self.lyric_label is not None:
             self.lyric_label.setText(text)
         elif hasattr(self, "lbl_current_lyric") and self.lbl_current_lyric is not None:
             self.lbl_current_lyric.setText(text)
+        if hasattr(self, "upload_sync_button"):
+            self.upload_sync_button.setVisible(text == "Lyrics Not Found")
+
+    def set_loading_state(self, loading, message="Loading media..."):
+        self.empty_state_widget.setVisible(bool(loading))
+        self.empty_message.setText(
+            message if loading else "Ready to play"
+        )
+        if loading:
+            self.prev_lyric.hide()
+            self.current_lyric.hide()
+            self.next_lyric.hide()
+            self.timing_edit_slot.hide()
+            self.upload_sync_button.hide()
+        elif not self.parent._current_media_path:
+            self.empty_state_widget.show()
+        else:
+            self.empty_state_widget.hide()
+            self.prev_lyric.show()
+            self.current_lyric.show()
+            self.next_lyric.show()
+            self.timing_edit_slot.show()
+
+    def set_current_lyric_word(self, text, word_index):
+        display_key = (text, word_index)
+        if display_key == self._last_word_display:
+            return
+        self._last_word_display = display_key
+
+        if word_index < 0:
+            self.set_current_lyric(text)
+            self._last_word_display = display_key
+            return
+
+        words = list(re.finditer(r"\w+(?:['’]\w+)*", text, re.UNICODE))
+        if word_index >= len(words):
+            self.set_current_lyric(text)
+            self._last_word_display = display_key
+            return
+
+        word = words[word_index]
+        color = self.current_lyric.palette().highlight().color().name()
+        markup = (
+            html.escape(text[:word.start()])
+            + f'<span style="color: {color}; font-weight: bold;">'
+            + html.escape(word.group())
+            + "</span>"
+            + html.escape(text[word.end():])
+        )
+        self._current_animator.set_text(markup, animate=False)
+        if hasattr(self, "upload_sync_button"):
+            self.upload_sync_button.setVisible(text == "Lyrics Not Found")
+
+    def set_lyrics_not_found(self):
+        self.set_current_lyric("Lyrics Not Found")
+        self.set_prev_lyric("")
+        self.set_next_lyric("")
 
     def set_prev_lyric(self, text, animate=False):
         self._prev_animator.set_text(text, animate=animate)
@@ -208,15 +355,47 @@ class DashboardPanel:
     def set_next_lyric(self, text, animate=False):
         self._next_animator.set_text(text, animate=animate)
 
-    def animate_lyrics(self, current, prev, next_text):
+    def animate_lyrics(self, current, prev, next_text, word_index=None):
         """Advance to a new synced lyric line, with the transition animated."""
-        self.set_current_lyric(current, animate=True)
+        if word_index is None:
+            self.set_current_lyric(current, animate=True)
+        else:
+            self.set_current_lyric_word(current, word_index)
         self.set_prev_lyric(prev, animate=True)
         self.set_next_lyric(next_text, animate=True)
 
     def set_lyric_font_size(self, size):
+        self._manual_lyric_font_size = True
+        self._apply_lyric_font_size(size)
+
+    def _apply_lyric_font_size(self, size):
         self.current_lyric.setFont(QFont("Segoe UI", size, QFont.Weight.Bold))
         self._current_animator.set_base_font_size(size)
+
+    def set_configured_lyric_font_size(self, size):
+        self._manual_lyric_font_size = True
+        self._apply_lyric_font_size(size)
+
+    def update_automatic_lyric_font_size(self):
+        self._update_automatic_lyric_font_size()
+
+    def _update_automatic_lyric_font_size(self):
+        if (
+            self._manual_lyric_font_size
+            or not hasattr(self, "current_lyric")
+            or not hasattr(self, "_current_animator")
+        ):
+            return
+        width = self.lyrics_page.width() - 80
+        height = self.lyrics_page.height() - 80
+        if width <= 0 or height <= 0:
+            return
+        size = max(12, min(48, int(min(width / 30, height / 7))))
+        if size != self._current_animator._base_size:
+            self._apply_lyric_font_size(size)
+
+    def set_timing_edit_available(self, available):
+        self.timing_edit_button.setVisible(bool(available))
 
     def get_lyric_font_size(self):
         return self._current_animator._base_size

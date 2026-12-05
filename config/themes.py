@@ -5,7 +5,7 @@ THEMES = {
         "surface2": "#2d2d2d",
         "text": "#e0e0e0",
         "text_secondary": "#999999",
-        "accent": "#4CAF50",
+        "accent": "#0078d4",
         "border": "#333333",
         "hover": "#353535",
         "header_bg": "#1e1e1e",

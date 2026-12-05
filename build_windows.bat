@@ -1,86 +1,100 @@
 @echo off
-REM build_windows.bat - Build standalone Nyimbo application for Windows
+setlocal
+cd /d "%~dp0"
 
-set APP_NAME=nyimbo
-set VERSION=1.0.0
-set BUILD_DIR=dist
-
-echo =========================================
-echo   Building %APP_NAME% v%VERSION% for Windows
-echo =========================================
-echo.
-
-echo [1/5] Cleaning previous builds...
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
-for %%f in (*.spec) do del /q "%%f"
-
-echo [2/5] Installing build dependencies...
-pip install --upgrade pip
-pip install pyinstaller PyQt6 mutagen miniaudio sounddevice numpy scipy opencv-python moviepy
-
-echo [3/5] Building executable...
-pyinstaller ^
-    --name="%APP_NAME%" ^
-    --windowed ^
-    --onefile ^
-    --add-data="assets;assets" ^
-    --add-data="version.txt;." ^
-    --add-data="LICENSE;." ^
-    --hidden-import=PyQt6 ^
-    --hidden-import=PyQt6.QtCore ^
-    --hidden-import=PyQt6.QtGui ^
-    --hidden-import=PyQt6.QtWidgets ^
-    --hidden-import=mutagen ^
-    --hidden-import=mutagen.mp3 ^
-    --hidden-import=mutagen.id3 ^
-    --hidden-import=mutagen.flac ^
-    --hidden-import=mutagen.mp4 ^
-    --hidden-import=miniaudio ^
-    --hidden-import=sounddevice ^
-    --hidden-import=scipy.signal ^
-    --hidden-import=cv2 ^
-    --hidden-import=numpy ^
-    --hidden-import=moviepy ^
-    --hidden-import=PIL ^
-    --collect-all=PyQt6 ^
-    --collect-all=moviepy ^
-    --collect-all=sounddevice ^
-    --icon="assets/icons/logo.png" ^
-    main.py
-
-if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Build failed!
-    pause
+set "APP_NAME=Nyimbo"
+set "APP_EXE=nyimbo.exe"
+set "PYTHON=python"
+if exist ".venv\Scripts\python.exe" set "PYTHON=.venv\Scripts\python.exe"
+if exist "venv\Scripts\python.exe" set "PYTHON=venv\Scripts\python.exe"
+set /p VERSION=<version.txt
+if not defined VERSION (
+    echo ERROR: version.txt is empty.
     exit /b 1
 )
 
-echo [4/5] Creating release package...
-set PACKAGE_DIR=%BUILD_DIR%\%APP_NAME%-%VERSION%-windows
+for /f "tokens=1,* delims==" %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -File "build_metadata.ps1" -PythonPath "%PYTHON%"') do set "%%A=%%B"
+if errorlevel 1 (
+    echo ERROR: Could not detect the current build metadata.
+    exit /b 1
+)
 
-mkdir "%PACKAGE_DIR%" 2>nul
-mkdir "%PACKAGE_DIR%\assets" 2>nul
-mkdir "%PACKAGE_DIR%\assets\icons" 2>nul
+if not defined BUILD_DATE (
+    echo ERROR: Could not detect the build date.
+    exit /b 1
+)
+if not defined BUILD_OS (
+    echo ERROR: Could not detect the current Windows version.
+    exit /b 1
+)
+if /i "%PYTHON_ARCH%"=="amd64" set "BUILD_ARCH=x64"
+if /i "%PYTHON_ARCH%"=="x86_64" set "BUILD_ARCH=x64"
+if /i "%PYTHON_ARCH%"=="x86" set "BUILD_ARCH=x86"
+if /i "%PYTHON_ARCH%"=="i386" set "BUILD_ARCH=x86"
+if /i "%PYTHON_ARCH%"=="arm64" set "BUILD_ARCH=arm64"
+if not defined BUILD_ARCH (
+    echo ERROR: Unsupported Python build architecture: %PYTHON_ARCH%
+    exit /b 1
+)
 
-copy /Y "dist\%APP_NAME%.exe" "%PACKAGE_DIR%\"
-xcopy /E /I /Y "assets\icons" "%PACKAGE_DIR%\assets\icons"
+set "BUILD_STEM=%APP_NAME%-v%VERSION%-%BUILD_DATE%-%BUILD_OS%-%BUILD_ARCH%"
+set "PYI_DIST=dist\windows-build"
+set "PYI_WORK=build\windows-build"
+set "PACKAGE_DIR=dist\%BUILD_STEM%-portable"
+set "PACKAGE_ZIP=dist\%BUILD_STEM%-portable.zip"
+set "BUILD_METADATA=build\installer_metadata.iss"
+
+echo =========================================
+echo   Building %BUILD_STEM%
+echo =========================================
+echo.
+
+echo [1/4] Installing build dependencies...
+"%PYTHON%" -m pip install -r requirements.txt pyinstaller moviepy
+if errorlevel 1 exit /b 1
+
+echo [2/4] Building executable...
+"%PYTHON%" -m PyInstaller --clean --noconfirm --distpath "%PYI_DIST%" --workpath "%PYI_WORK%" nyimbo.spec
+if errorlevel 1 (
+    echo ERROR: Executable build failed.
+    exit /b 1
+)
+if not exist "%PYI_DIST%\%APP_EXE%" (
+    echo ERROR: Expected executable was not created: %PYI_DIST%\%APP_EXE%
+    exit /b 1
+)
+
+echo [3/4] Preparing metadata for manual Inno Setup compilation...
+(
+    echo #define MyAppVersion "%VERSION%"
+    echo #define BuildDate "%BUILD_DATE%"
+    echo #define BuildOS "%BUILD_OS%"
+    echo #define BuildArchitecture "%BUILD_ARCH%"
+    echo #define MyAppExePath "%PYI_DIST%\%APP_EXE%"
+) > "%BUILD_METADATA%"
+if errorlevel 1 (
+    echo ERROR: Could not write installer metadata.
+    exit /b 1
+)
+
+echo [4/4] Creating portable archive...
+if not exist "%PACKAGE_DIR%\assets\icons" mkdir "%PACKAGE_DIR%\assets\icons"
+copy /Y "%PYI_DIST%\%APP_EXE%" "%PACKAGE_DIR%\"
+if errorlevel 1 exit /b 1
+xcopy /E /I /Y "assets\icons" "%PACKAGE_DIR%\assets\icons" >nul
+if errorlevel 1 exit /b 1
 copy /Y "version.txt" "%PACKAGE_DIR%\"
-copy /Y "LICENSE" "%PACKAGE_DIR%\" 2>nul
-
-echo [5/5] Creating archive...
-powershell Compress-Archive -Path "%PACKAGE_DIR%" -DestinationPath "%BUILD_DIR%\%APP_NAME%-%VERSION%-windows-portable.zip" -Force
-
-if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Archive creation failed!
-    pause
+if errorlevel 1 exit /b 1
+copy /Y "LICENSE" "%PACKAGE_DIR%\" >nul
+powershell -NoProfile -Command "Compress-Archive -Path '%PACKAGE_DIR%\*' -DestinationPath '%PACKAGE_ZIP%' -Force"
+if errorlevel 1 (
+    echo ERROR: Portable archive creation failed.
     exit /b 1
 )
 
 rmdir /s /q "%PACKAGE_DIR%"
-
 echo.
-echo =========================================
-echo   Build complete!
-echo   Output: %BUILD_DIR%\%APP_NAME%-%VERSION%-windows-portable.zip
-echo =========================================
-pause
+echo Portable: %PACKAGE_ZIP%
+echo To create the installer, open installer.iss in Inno Setup and compile it manually.
+echo The build metadata is available in %BUILD_METADATA%.
+exit /b 0

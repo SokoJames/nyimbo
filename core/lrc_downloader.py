@@ -6,15 +6,15 @@ import urllib.error
 
 
 class LRCDownloader:
-    """Downloads synced LRC files from lrclib.net and merges them with audio."""
+    """Downloads synced lyrics from lrclib.net and embeds them in media."""
     
     BASE_URL = "https://lrclib.net/api"
     
     @staticmethod
     def search_and_download(audio_path: str, artist: str = "", title: str = "") -> bool:
         """
-        Search for synced lyrics and save them next to the audio file.
-        Returns True if lyrics were downloaded and saved.
+        Search for synced lyrics and embed them in the media file.
+        Returns True only when embedded persistence succeeds.
         """
         if not artist or not title:
             artist, title = LRCDownloader._guess_artist_title(audio_path)
@@ -28,14 +28,13 @@ class LRCDownloader:
             lrc_content = LRCDownloader._search(artist, title)
         
         if lrc_content:
-            base = os.path.splitext(audio_path)[0]
-            lrc_path = base + '.lrc'
-            
-            with open(lrc_path, 'w', encoding='utf-8') as f:
-                f.write(lrc_content)
-            
-            print(f"Downloaded synced lyrics to: {lrc_path}")
-            return True
+            from core.lyrics_engine import LyricsEngine
+            engine = LyricsEngine()
+            if engine.save_lyrics(audio_path, lrc_content):
+                print("Downloaded lyrics were embedded in the media file.")
+                return True
+            print(engine.last_persistence_error or "Could not embed downloaded lyrics.")
+            return False
         
         print(f"No synced lyrics found for: {artist} - {title}")
         return False
@@ -131,11 +130,11 @@ class LRCDownloader:
     
     @staticmethod
     def is_lyrics_available(audio_path: str) -> bool:
-        """Check if LRC file exists for the audio file."""
-        base = os.path.splitext(audio_path)[0]
-        return os.path.exists(base + '.lrc')
+        """Check for embedded lyrics, including legacy sidecars."""
+        from core.lyrics_engine import LyricsEngine
+        return bool(LyricsEngine().find_or_extract_lyrics(audio_path))
     
     @staticmethod
-    def get_lyrics_path(audio_path: str) -> str:
-        """Get the expected LRC file path for an audio file."""
-        return os.path.splitext(audio_path)[0] + '.lrc'
+    def get_lyrics_path(audio_path: str):
+        """Lyrics are embedded; legacy callers should not expect a sidecar."""
+        return None

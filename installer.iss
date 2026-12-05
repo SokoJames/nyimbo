@@ -1,10 +1,9 @@
-; Nyimbo Windows Installer Script
-; Inno Setup Script for Nyimbo v1.0.0
+; Run build_windows.bat first to generate the current build metadata.
 
+#include "build\installer_metadata.iss"
 #define MyAppName "Nyimbo"
-#define MyAppVersion "1.0.0"
 #define MyAppPublisher "Soko James"
-#define MyAppCopyright "2024 Soko James"
+#define MyAppCopyright GetDateTimeString("yyyy", "", "") + " Soko James"
 #define MyAppURL "https://github.com/sokojames/nyimbo"
 #define MyAppExeName "nyimbo.exe"
 
@@ -41,13 +40,18 @@ SetupIconFile=assets\icons\logo.ico
 
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if BuildArchitecture == "x64"
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
+#elif BuildArchitecture == "arm64"
+ArchitecturesInstallIn64BitMode=arm64
+ArchitecturesAllowed=arm64
+#endif
 
 MinVersion=6.1sp1
 
 OutputDir=dist
-OutputBaseFilename={#MyAppName}-{#MyAppVersion}-windows-installer
+OutputBaseFilename={#MyAppName}-v{#MyAppVersion}-{#BuildDate}-{#BuildOS}-{#BuildArchitecture}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -56,7 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyAppExePath}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "version.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist

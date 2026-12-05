@@ -118,6 +118,10 @@ class FloatingLyrics(QWidget):
             self.lyrics_label.setText(current_text)
             self._resize_within_bounds()
 
+    def clear_lyrics(self):
+        self.lyrics_label.clear()
+        self._resize_within_bounds()
+
     def update_progress(self, progress):
         pass
 

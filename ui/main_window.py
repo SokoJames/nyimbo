@@ -1,10 +1,12 @@
+import base64
+import hashlib
 import os
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QSplitter,
     QFileDialog, QMenuBar, QMenu, QStatusBar,
     QMessageBox
 )
-from PyQt6.QtCore import Qt, QTimer, QSettings
+from PyQt6.QtCore import Qt, QTimer, QSettings, QThreadPool, pyqtSlot
 from PyQt6.QtGui import QAction, QFont, QIcon, QPixmap
 
 from mutagen.mp3 import MP3
@@ -12,19 +14,24 @@ from mutagen.id3 import ID3, TIT2, TPE1, TALB, TDRC, TCON, TRCK, COMM, APIC
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4
 from mutagen.mp4 import MP4Cover
+from mutagen.oggvorbis import OggVorbis
+from mutagen.wave import WAVE
 
-from core.audio_engine import AudioEngine
+from core.audio_engine import AudioDecodeWorker, AudioEngine
 from core.video_engine import VideoEngine
 from core.lyrics_engine import LyricsEngine
 from core.lyrics_worker import LyricsFetchWorker
+from core.sync_engine import WordAlignmentWorker
 from core.utils import resource_path
 from config.themes import get_theme
 from ui.header_toolbar import HeaderToolbar
 from ui.playlist_panel import PlaylistPanel
 from ui.dashboard_panel import DashboardPanel
 from ui.video_widget import VideoWidget
+from ui.floating_video import FloatingVideoWindow
 from ui.about_dialog import AboutPage
 from ui.metadata_prompt import MetadataPrompt
+from ui.lyrics_sync_dialog import LyricsSyncDialog, LyricsTimingDialog
 from ui.floating_lyrics import FloatingLyrics
 from ui.equalizer_panel import EqualizerPanel
 from core.video_recorder import VideoRecorder
@@ -32,6 +39,9 @@ from core.equalizer import EQ_PRESETS
 
 
 class MainWindow(QMainWindow):
+    PLAYBACK_TIMER_INTERVAL_MS = 30
+    VIDEO_POPOUT_TIMER_INTERVAL_MS = 100
+
     def __init__(self):
         super().__init__()
         
@@ -48,38 +58,66 @@ class MainWindow(QMainWindow):
         self._lyrics_worker = None
         self._lyrics_workers = set()
         self._lyrics_pending_fetch = None
+        self._word_alignment_worker = None
+        self._pending_word_alignment = None
+        self._lyrics_sync_active = False
+        self._lyrics_sync_song_finished = False
         self._song_finish_guard = False
         self._shuffle_bag = []
         self._is_video_mode = False
         self._audio_loaded = False
+        self._audio_loading = False
         self._current_media_path = None
+        self._current_artist = ""
+        self._current_title = ""
+        self._floating_video_window = None
+        self._main_hidden_for_video_popout = False
         self._sync_offset = 0.0  # Fine-tuning offset for A/V sync
         self._video_started = False
         self._audio_started = False
+        self._audio_load_generation = 0
+        self._audio_load_workers = {}
         
         self.settings = QSettings("Nyimbo", "Nyimbo")
+        self._saved_lyric_font_size = (
+            self.settings.value("lyrics/font_size", type=int)
+            if self.settings.contains("lyrics/font_size")
+            else None
+        )
         self.floating_lyrics = FloatingLyrics(self)
         self.about_page = AboutPage(self)
         
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_playback)
-        self.timer.setInterval(30)  # Faster timer for better sync
+        self.timer.setInterval(self.PLAYBACK_TIMER_INTERVAL_MS)
         
         self.header = HeaderToolbar(self)
         self.playlist_panel = PlaylistPanel(self)
         self.dashboard = DashboardPanel(self)
+        if self._saved_lyric_font_size is not None:
+            self.dashboard.set_configured_lyric_font_size(
+                max(12, min(48, self._saved_lyric_font_size))
+            )
         self.equalizer_panel = EqualizerPanel(self)
         self.video_widget = VideoWidget()
+        self.video_widget.popout_requested.connect(self.toggle_video_popout)
+        self.video_widget.fullscreen_requested.connect(self.toggle_video_fullscreen)
+        self.video_widget.edit_lyrics_requested.connect(self.upload_and_sync_lyrics)
+        self.video_engine.set_video_output(self.video_widget.video_surface)
+        self._word_alignment_pool = QThreadPool(self)
+        self._word_alignment_pool.setMaxThreadCount(1)
+        self._audio_load_pool = QThreadPool(self)
+        self._audio_load_pool.setMaxThreadCount(2)
         
         self.setup_ui()
         self.setup_menubar()
         self.setup_statusbar()
         
         # Connect video engine signals
-        self.video_engine.frame_ready.connect(self.video_widget.set_frame)
         self.video_engine.video_finished.connect(self._on_video_finished)
         self.video_engine.position_changed.connect(self._on_video_position_changed)
-        self.video_engine.audio_extracted.connect(self._on_audio_extracted)
+        self.video_engine.duration_changed.connect(self._on_video_duration_changed)
+        self.video_engine.error_occurred.connect(self._on_video_error)
         
         self.setAcceptDrops(True)
         self._restore_session()
@@ -197,8 +235,21 @@ class MainWindow(QMainWindow):
         self.content_stack.setCurrentIndex(3)
     
     def _sync_floating_lyrics_visibility(self):
-        """Show floating lyrics only while the main window is minimized."""
-        if self.isMinimized():
+        """Show lyrics while media plays behind the main or pop-out window."""
+        is_playing = self.audio.is_playing or self.video_engine.is_playing
+        hidden_with_video = (
+            self.isHidden()
+            and self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+        )
+        if (self.isMinimized() or hidden_with_video) and is_playing:
+            if (
+                self._is_video_mode
+                and self._floating_video_window is not None
+                and self._floating_video_window.isVisible()
+            ):
+                self.floating_lyrics.hide()
+                return
             if not self.floating_lyrics.isVisible():
                 self.floating_lyrics._force_show_unminimized()
             else:
@@ -221,6 +272,114 @@ class MainWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
+
+    def toggle_video_popout(self, fullscreen=False):
+        if not self._is_video_mode:
+            return
+        if self._floating_video_window and self._floating_video_window.isVisible():
+            self._return_video_to_main()
+            return
+
+        self.content_stack.setCurrentIndex(1)
+        window = FloatingVideoWindow(self.video_widget, self)
+        self._floating_video_window = window
+        self._update_playback_timer_rate()
+        window.closed.connect(self._on_video_popout_closed)
+        window.return_requested.connect(self._return_video_to_main)
+        window.fullscreen_changed.connect(self._on_video_fullscreen_changed)
+        self.video_widget.controls_overlay.set_detached(True)
+        if fullscreen:
+            window.return_to_main_after_fullscreen = True
+            window.showFullScreen()
+            window.fullscreen_changed.emit(True)
+        else:
+            window.show()
+        window.raise_()
+        window.activateWindow()
+        self.video_widget.show()
+        self.video_widget._schedule_overlay_sync()
+        QTimer.singleShot(0, self._refresh_video_caption)
+        QTimer.singleShot(100, self._refresh_video_caption)
+
+    def _refresh_video_caption(self):
+        if not self._is_video_mode or not self.lyrics_engine.has_lyrics():
+            return
+        self._on_video_position_changed(self.video_engine.get_position())
+        self.video_widget._sync_caption_overlay()
+
+    def _update_playback_timer_rate(self):
+        popout_active = (
+            self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+        )
+        recording = self.video_recorder.is_recording
+        interval = (
+            self.VIDEO_POPOUT_TIMER_INTERVAL_MS
+            if popout_active and not recording
+            else self.PLAYBACK_TIMER_INTERVAL_MS
+        )
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
+
+    def toggle_video_fullscreen(self):
+        if not self._is_video_mode:
+            return
+        if self._floating_video_window is None:
+            self.toggle_video_popout(fullscreen=True)
+            return
+        self._floating_video_window.toggle_fullscreen()
+
+    def _on_video_fullscreen_changed(self, fullscreen):
+        self.video_widget.set_fullscreen(fullscreen)
+        QTimer.singleShot(0, self.video_widget._sync_video_overlays)
+        window = self._floating_video_window
+        if (
+            not fullscreen
+            and window is not None
+            and window.return_to_main_after_fullscreen
+        ):
+            window.return_to_main_after_fullscreen = False
+            QTimer.singleShot(0, self._return_video_to_main)
+
+    def _return_video_to_main(self, show_main=True):
+        window = self._floating_video_window
+        if window is None:
+            return
+        self._floating_video_window = None
+        self._update_playback_timer_rate()
+        window.closed.disconnect(self._on_video_popout_closed)
+        window.return_requested.disconnect(self._return_video_to_main)
+        self.content_stack.insertWidget(1, self.video_widget)
+        window.close()
+        window.deleteLater()
+        self.video_widget.controls_overlay.set_detached(False)
+        self.video_widget.set_fullscreen(False)
+
+        if self._is_video_mode:
+            self.content_stack.setCurrentIndex(1)
+        self._main_hidden_for_video_popout = False
+        if show_main:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _on_video_popout_closed(self):
+        window = self._floating_video_window
+        if window is None:
+            return
+        self._floating_video_window = None
+        self._update_playback_timer_rate()
+        window.return_requested.disconnect(self._return_video_to_main)
+        self.content_stack.insertWidget(1, self.video_widget)
+        window.deleteLater()
+        self.video_widget.controls_overlay.set_detached(False)
+        self.video_widget.set_fullscreen(False)
+
+        if self._is_video_mode and not self._main_hidden_for_video_popout:
+            self.content_stack.setCurrentIndex(1)
+        if self._main_hidden_for_video_popout:
+            self._main_hidden_for_video_popout = False
+            QTimer.singleShot(0, self.close)
     
     def apply_theme(self):
         theme_name = "Dark" if self.dark_mode else "Light"
@@ -241,18 +400,27 @@ class MainWindow(QMainWindow):
         
         self.setStyleSheet(f"""
             QMainWindow {{ background-color: {bg}; }}
+            QDialog, QMessageBox {{ background-color: {bg}; color: {text}; }}
+            QMessageBox QLabel {{ color: {text}; background: transparent; }}
             #centralWidget {{ background-color: {bg}; }}
             #headerToolbar {{ background-color: {header_bg}; border-bottom: 1px solid {border}; padding: 3px 8px; spacing: 6px; }}
             QToolButton {{ color: {text_secondary}; padding: 4px 10px; border-radius: 4px; font-size: 11px; border: none; }}
             QToolButton:hover {{ background-color: {hover}; color: {text}; }}
+            QToolButton#lyricsResyncButton {{ color: #ffffff; background: transparent; padding: 0px; font-size: 18px; }}
+            QToolButton#lyricsResyncButton:hover {{ background-color: transparent; color: #ffffff; }}
             QToolButton::menu-indicator {{ image: none; }}
             #leftPanel {{ background-color: {sidebar_bg}; border-right: 1px solid {border}; }}
             #playlistHeader {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
-            #playlistWidget {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; font-size: 12px; }}
-            #playlistWidget::item {{ padding: 10px 12px; border-bottom: 1px solid {border}; }}
-            #playlistWidget::item:hover {{ background-color: {sidebar_bg}; color: {text}; }}
-            #playlistWidget::item:selected {{ background-color: {hover}; color: {text}; }}
-            #playlistWidget::item:selected:hover {{ background-color: {hover}; color: {text}; }}
+            #playlistWidget, #playlistVideos, #playlistSingles {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; font-size: 12px; padding: 6px; }}
+            #playlistWidget::item, #playlistVideos::item, #playlistSingles::item {{ padding: 0px; border: none; border-radius: 8px; }}
+            #playlistWidget::item:hover, #playlistVideos::item:hover, #playlistSingles::item:hover {{ background-color: {hover}; }}
+            #playlistWidget::item:selected, #playlistVideos::item:selected, #playlistSingles::item:selected {{ background-color: {hover}; border-left: 3px solid {accent}; }}
+            #playlistWidget::item:selected:hover, #playlistVideos::item:selected:hover, #playlistSingles::item:selected:hover {{ background-color: {hover}; }}
+            #playlistTabs::pane {{ border: none; }}
+            #playlistTabs QTabBar::tab {{ color: {text_secondary}; background-color: {sidebar_bg}; border: none; padding: 8px 10px; }}
+            #playlistTabs QTabBar::tab:selected {{ color: {accent}; border-bottom: 2px solid {accent}; }}
+            #pinnedAlbumHeader {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; }}
+            #pinnedAlbumHeader::item {{ padding: 0px; border: none; border-radius: 8px; }}
             #rightPanel {{ background-color: {bg}; }}
             #songInfo {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
             #lyricsScroll {{ background-color: {scroll_bg}; border: none; }}
@@ -326,6 +494,8 @@ class MainWindow(QMainWindow):
             }}
         """)
         
+        self.playlist_panel.apply_theme(t)
+        self.dashboard.apply_theme(t)
         self.dashboard.cover_label.setStyleSheet(f"background-color: {surface2}; border-radius: 4px; color: {text_secondary}; font-size: 11px;")
         
         if hasattr(self, 'theme_action'):
@@ -369,10 +539,20 @@ class MainWindow(QMainWindow):
         self._shuffle_bag = []
     
     def show_metadata_panel(self):
-        if not self.audio.file_path:
+        if self._is_video_mode or not self._current_media_path:
             QMessageBox.warning(self, "Warning", "Please load an audio file first.")
             return
-        self._load_metadata_into_form()
+        supported_types = {".mp3", ".wav", ".ogg", ".flac", ".m4a"}
+        extension = os.path.splitext(self._current_media_path)[1].lower()
+        if extension not in supported_types:
+            QMessageBox.warning(
+                self,
+                "Metadata editing unavailable",
+                f"Metadata editing is not supported for {extension or 'this file type'}.",
+            )
+            return
+        if not self._load_metadata_into_form():
+            return
         self.content_stack.setCurrentIndex(2)
 
     def show_equalizer_panel(self):
@@ -412,13 +592,23 @@ class MainWindow(QMainWindow):
         self.equalizer_panel.preset_combo.setCurrentText("Flat")
     
     def _load_metadata_into_form(self):
-        if not self.audio.file_path:
-            return
+        file_path = self._current_media_path
+        if not file_path or self._is_video_mode:
+            return False
+        d = self.dashboard
+        for field in (
+            d.meta_title, d.meta_artist, d.meta_album, d.meta_year,
+            d.meta_genre, d.meta_track,
+        ):
+            field.clear()
+        d.meta_comment.clear()
+        self.original_cover = None
+        self.new_cover_data = None
+        self._show_meta_cover(b"")
         try:
-            ext = os.path.splitext(self.audio.file_path)[1].lower()
-            d = self.dashboard
+            ext = os.path.splitext(file_path)[1].lower()
             if ext == '.mp3':
-                audio = MP3(self.audio.file_path, ID3=ID3)
+                audio = MP3(file_path, ID3=ID3)
                 if audio.tags:
                     tags = audio.tags
                     d.meta_title.setText(str(tags.get('TIT2', '')))
@@ -427,32 +617,66 @@ class MainWindow(QMainWindow):
                     d.meta_year.setText(str(tags.get('TDRC', '')))
                     d.meta_genre.setText(str(tags.get('TCON', '')))
                     d.meta_track.setText(str(tags.get('TRCK', '')))
-                    self.original_cover = None
-                    for tag in tags.values():
-                        if hasattr(tag, 'data'):
-                            self.original_cover = tag.data
-                            self._show_meta_cover(tag.data)
-                            break
+                    comments = tags.getall('COMM')
+                    if comments:
+                        d.meta_comment.setPlainText(comments[0].text[0])
+                    pictures = tags.getall('APIC')
+                    if pictures:
+                        self.original_cover = pictures[0].data
+                        self._show_meta_cover(pictures[0].data)
+            elif ext == '.wav':
+                audio = WAVE(file_path)
+                if audio.tags:
+                    tags = audio.tags
+                    for frame, field in (
+                        ('TIT2', d.meta_title), ('TPE1', d.meta_artist),
+                        ('TALB', d.meta_album), ('TDRC', d.meta_year),
+                        ('TCON', d.meta_genre), ('TRCK', d.meta_track),
+                    ):
+                        if tags.get(frame):
+                            field.setText(str(tags[frame]))
+                    comments = tags.getall('COMM')
+                    if comments:
+                        d.meta_comment.setPlainText(comments[0].text[0])
+                    pictures = tags.getall('APIC')
+                    if pictures:
+                        self.original_cover = pictures[0].data
+                        self._show_meta_cover(pictures[0].data)
             elif ext == '.flac':
-                audio = FLAC(self.audio.file_path)
+                audio = FLAC(file_path)
                 d.meta_title.setText(audio.get('title', [''])[0])
                 d.meta_artist.setText(audio.get('artist', [''])[0])
                 d.meta_album.setText(audio.get('album', [''])[0])
                 d.meta_year.setText(audio.get('date', [''])[0])
                 d.meta_genre.setText(audio.get('genre', [''])[0])
                 d.meta_track.setText(audio.get('tracknumber', [''])[0])
+                d.meta_comment.setPlainText(audio.get('comment', [''])[0])
                 self.original_cover = None
                 if audio.pictures:
                     self.original_cover = audio.pictures[0].data
                     self._show_meta_cover(audio.pictures[0].data)
+            elif ext == '.ogg':
+                audio = OggVorbis(file_path)
+                d.meta_title.setText(audio.get('title', [''])[0])
+                d.meta_artist.setText(audio.get('artist', [''])[0])
+                d.meta_album.setText(audio.get('album', [''])[0])
+                d.meta_year.setText(audio.get('date', [''])[0])
+                d.meta_genre.setText(audio.get('genre', [''])[0])
+                d.meta_track.setText(audio.get('tracknumber', [''])[0])
+                d.meta_comment.setPlainText(audio.get('comment', [''])[0])
+                cover_data = self.playlist_panel._get_cover_from_metadata(file_path)
+                if cover_data:
+                    self.original_cover = cover_data
+                    self._show_meta_cover(cover_data)
             elif ext == '.m4a':
-                audio = MP4(self.audio.file_path)
+                audio = MP4(file_path)
                 if audio.tags:
                     d.meta_title.setText(audio.tags.get('\xa9nam', [''])[0])
                     d.meta_artist.setText(audio.tags.get('\xa9ART', [''])[0])
                     d.meta_album.setText(audio.tags.get('\xa9alb', [''])[0])
                     d.meta_year.setText(audio.tags.get('\xa9day', [''])[0])
                     d.meta_genre.setText(audio.tags.get('\xa9gen', [''])[0])
+                    d.meta_comment.setPlainText(audio.tags.get('\xa9cmt', [''])[0])
                     trck = audio.tags.get('trkn', [(0, 0)])[0]
                     d.meta_track.setText(str(trck[0]) if trck[0] else '')
                     self.original_cover = None
@@ -460,12 +684,28 @@ class MainWindow(QMainWindow):
                         self.original_cover = audio.tags['covr'][0]
                         self._show_meta_cover(audio.tags['covr'][0])
         except Exception as e:
-            print(f"Error loading metadata: {e}")
+            QMessageBox.warning(self, "Could not read metadata", str(e))
+            return False
+        return True
+
+    @staticmethod
+    def _cover_mime_type(data):
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return "image/webp"
+        return "image/jpeg"
     
     def _show_meta_cover(self, data):
         try:
             pixmap = QPixmap()
             pixmap.loadFromData(data)
+            if pixmap.isNull():
+                pixmap = QPixmap(resource_path("assets/icons/song.png"))
             scaled = pixmap.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.dashboard.meta_cover.setPixmap(scaled)
         except Exception as e:
@@ -487,57 +727,145 @@ class MainWindow(QMainWindow):
         self.dashboard.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     
     def save_metadata(self):
-        if not self.audio.file_path:
+        file_path = self._current_media_path
+        if self._is_video_mode or not file_path:
+            QMessageBox.warning(self, "Warning", "Load an audio file before saving metadata.")
             return
         try:
-            ext = os.path.splitext(self.audio.file_path)[1].lower()
+            ext = os.path.splitext(file_path)[1].lower()
             d = self.dashboard
-            if ext == '.mp3':
-                audio = MP3(self.audio.file_path, ID3=ID3)
+            if ext in {'.mp3', '.wav'}:
+                audio = MP3(file_path, ID3=ID3) if ext == '.mp3' else WAVE(file_path)
                 if not audio.tags:
-                    audio.tags = ID3()
+                    if ext == '.mp3':
+                        audio.tags = ID3()
+                    else:
+                        audio.add_tags()
                 tags = audio.tags
-                tags.delall('TIT2'); tags.add(TIT2(encoding=3, text=d.meta_title.text()))
-                tags.delall('TPE1'); tags.add(TPE1(encoding=3, text=d.meta_artist.text()))
-                tags.delall('TALB'); tags.add(TALB(encoding=3, text=d.meta_album.text()))
-                if d.meta_year.text(): tags.delall('TDRC'); tags.add(TDRC(encoding=3, text=d.meta_year.text()))
-                if d.meta_genre.text(): tags.delall('TCON'); tags.add(TCON(encoding=3, text=d.meta_genre.text()))
-                if d.meta_track.text(): tags.delall('TRCK'); tags.add(TRCK(encoding=3, text=d.meta_track.text()))
-                if d.meta_comment.toPlainText(): tags.delall('COMM'); tags.add(COMM(encoding=3, text=d.meta_comment.toPlainText()))
+                for tag_name, frame_type, value in (
+                    ('TIT2', TIT2, d.meta_title.text()),
+                    ('TPE1', TPE1, d.meta_artist.text()),
+                    ('TALB', TALB, d.meta_album.text()),
+                    ('TDRC', TDRC, d.meta_year.text()),
+                    ('TCON', TCON, d.meta_genre.text()),
+                    ('TRCK', TRCK, d.meta_track.text()),
+                ):
+                    tags.delall(tag_name)
+                    if value.strip():
+                        tags.add(frame_type(encoding=3, text=value.strip()))
+                tags.delall('COMM')
+                comment = d.meta_comment.toPlainText().strip()
+                if comment:
+                    tags.add(COMM(encoding=3, lang='eng', desc='', text=comment))
                 cover = self.new_cover_data if self.new_cover_data else self.original_cover
                 tags.delall('APIC')
-                if cover: tags.add(APIC(encoding=3, mime='image/jpeg', type=3, desc='Cover', data=cover))
+                if cover:
+                    tags.add(APIC(
+                        encoding=3,
+                        mime=self._cover_mime_type(cover),
+                        type=3,
+                        desc='Cover',
+                        data=cover,
+                    ))
                 audio.save()
             elif ext == '.flac':
-                audio = FLAC(self.audio.file_path)
-                audio['title'] = d.meta_title.text()
-                audio['artist'] = d.meta_artist.text()
-                audio['album'] = d.meta_album.text()
-                audio['date'] = d.meta_year.text()
-                audio['genre'] = d.meta_genre.text()
-                audio['tracknumber'] = d.meta_track.text()
+                audio = FLAC(file_path)
+                for key, value in (
+                    ('title', d.meta_title.text()),
+                    ('artist', d.meta_artist.text()),
+                    ('album', d.meta_album.text()),
+                    ('date', d.meta_year.text()),
+                    ('genre', d.meta_genre.text()),
+                    ('tracknumber', d.meta_track.text()),
+                    ('comment', d.meta_comment.toPlainText()),
+                ):
+                    if value.strip():
+                        audio[key] = value.strip()
+                    else:
+                        audio.pop(key, None)
                 cover = self.new_cover_data if self.new_cover_data else self.original_cover
                 audio.clear_pictures()
                 if cover:
-                    pic = Picture(); pic.type = 3; pic.mime = 'image/jpeg'; pic.data = cover
+                    pic = Picture()
+                    pic.type = 3
+                    pic.mime = self._cover_mime_type(cover)
+                    pic.data = cover
                     audio.add_picture(pic)
                 audio.save()
+            elif ext == '.ogg':
+                audio = OggVorbis(file_path)
+                for key, value in (
+                    ('title', d.meta_title.text()),
+                    ('artist', d.meta_artist.text()),
+                    ('album', d.meta_album.text()),
+                    ('date', d.meta_year.text()),
+                    ('genre', d.meta_genre.text()),
+                    ('tracknumber', d.meta_track.text()),
+                    ('comment', d.meta_comment.toPlainText()),
+                ):
+                    if value.strip():
+                        audio[key] = value.strip()
+                    else:
+                        audio.pop(key, None)
+                cover = self.new_cover_data if self.new_cover_data else self.original_cover
+                if cover:
+                    picture = Picture()
+                    picture.type = 3
+                    picture.mime = self._cover_mime_type(cover)
+                    picture.data = cover
+                    audio["metadata_block_picture"] = [
+                        base64.b64encode(picture.write()).decode("ascii")
+                    ]
+                else:
+                    audio.pop("metadata_block_picture", None)
+                audio.save()
             elif ext == '.m4a':
-                audio = MP4(self.audio.file_path)
+                audio = MP4(file_path)
                 if not audio.tags:
                     from mutagen.mp4 import MP4Tags
                     audio.tags = MP4Tags()
-                audio.tags['\xa9nam'] = d.meta_title.text()
-                audio.tags['\xa9ART'] = d.meta_artist.text()
-                audio.tags['\xa9alb'] = d.meta_album.text()
-                audio.tags['\xa9day'] = d.meta_year.text()
-                audio.tags['\xa9gen'] = d.meta_genre.text()
-                if d.meta_track.text(): audio.tags['trkn'] = [(int(d.meta_track.text()), 0)]
+                for key, value in (
+                    ('\xa9nam', d.meta_title.text()),
+                    ('\xa9ART', d.meta_artist.text()),
+                    ('\xa9alb', d.meta_album.text()),
+                    ('\xa9day', d.meta_year.text()),
+                    ('\xa9gen', d.meta_genre.text()),
+                    ('\xa9cmt', d.meta_comment.toPlainText()),
+                ):
+                    if value.strip():
+                        audio.tags[key] = [value.strip()]
+                    else:
+                        audio.tags.pop(key, None)
+                track = d.meta_track.text().strip()
+                if track:
+                    track_number, separator, total_tracks = track.partition('/')
+                    audio.tags['trkn'] = [(
+                        int(track_number),
+                        int(total_tracks) if separator and total_tracks else 0,
+                    )]
+                else:
+                    audio.tags.pop('trkn', None)
                 cover = self.new_cover_data if self.new_cover_data else self.original_cover
-                if cover: audio.tags['covr'] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_JPEG)]
+                if cover:
+                    image_format = (
+                        MP4Cover.FORMAT_PNG
+                        if self._cover_mime_type(cover) == "image/png"
+                        else MP4Cover.FORMAT_JPEG
+                    )
+                    audio.tags['covr'] = [
+                        MP4Cover(cover, imageformat=image_format)
+                    ]
+                else:
+                    audio.tags.pop('covr', None)
                 audio.save()
+            else:
+                raise ValueError(f"Metadata editing is not supported for {ext or 'this file type'}.")
+
+            if self.new_cover_data:
+                self.original_cover = self.new_cover_data
+                self.new_cover_data = None
             QMessageBox.information(self, "Success", "Metadata saved!")
-            self.load_audio(self.audio.file_path)
+            self.load_audio(file_path)
             self.content_stack.setCurrentIndex(0)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Save failed: {str(e)}")
@@ -555,7 +883,7 @@ class MainWindow(QMainWindow):
     def open_video_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Open Video File", "",
-            "Video Files (*.mp4 *.avi *.mkv *.mov *.webm);;All Files (*)"
+            "Video Files (*.mp4 *.avi *.mkv *.mov *.webm *.flv *.wmv);;All Files (*)"
         )
         if file_path:
             self.playlist_panel.add_item(file_path)
@@ -567,21 +895,326 @@ class MainWindow(QMainWindow):
             self.playlist_panel.add_album(folder)
     
     def open_lrc_file(self):
-        if not self.audio.file_path:
+        media_path = self._current_media_path
+        if not media_path:
             QMessageBox.warning(self, "Warning", "Please load an audio file first.")
             return
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Open Lyrics File", os.path.dirname(self.audio.file_path),
+            self, "Open Lyrics File", os.path.dirname(media_path),
             "Lyrics Files (*.lrc *.txt);;All Files (*)"
         )
         if file_path:
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(file_path, 'r', encoding='utf-8-sig') as f:
                 lrc_content = f.read()
             if self.lyrics_engine.load_from_string(lrc_content):
-                self.lyrics_engine.embed_lyrics(self.audio.file_path, lrc_content)
-                self.statusbar.showMessage("Imported and embedded lyrics into audio file")
+                if not self._save_lyrics_to_media(media_path, lrc_content):
+                    QMessageBox.critical(
+                        self,
+                        "Could not save lyrics",
+                        self.lyrics_engine.last_persistence_error or "Lyrics could not be saved.",
+                    )
+                    return
+                self.dashboard.set_timing_edit_available(True)
+                self.dashboard.set_current_lyric("")
+                self.dashboard.set_prev_lyric("")
+                self.dashboard.set_next_lyric("")
+                self.statusbar.showMessage("Lyrics imported and saved with the media.")
+                self._start_word_alignment(media_path, lrc_content)
             else:
                 QMessageBox.warning(self, "Error", "Could not parse lyrics file.")
+
+    def _save_lyrics_to_media(self, media_path, lyrics_content):
+        reload_video = (
+            self._is_video_mode
+            and media_path == self._current_media_path
+            and VideoEngine.is_video_file(media_path)
+        )
+        if not reload_video:
+            return self.lyrics_engine.save_lyrics(media_path, lyrics_content)
+
+        position = self.video_engine.get_position()
+        was_playing = self.video_engine.is_playing
+        self.video_engine.unload()
+        saved = self.lyrics_engine.save_lyrics(media_path, lyrics_content)
+
+        if not self.video_engine.load(media_path):
+            QMessageBox.warning(
+                self,
+                "Video could not be reloaded",
+                "Lyrics were saved, but the video could not be reopened. Reload it to continue playback.",
+            )
+            return saved
+        self.video_engine.restore_playback(position, was_playing)
+        QTimer.singleShot(0, self.video_widget._sync_video_overlays)
+        return saved
+
+    def _start_word_alignment(self, file_path, lyrics_content):
+        if (
+            file_path != self._current_media_path
+            or not lyrics_content
+            or self.lyrics_engine.has_word_timing()
+        ):
+            return
+
+        supported_audio = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
+        extension = os.path.splitext(file_path)[1].lower()
+        if extension not in supported_audio and not VideoEngine.is_video_file(
+            file_path
+        ):
+            return
+
+        worker = self._word_alignment_worker
+        if worker is not None:
+            if (
+                worker.audio_path != file_path
+                or worker.source_content != lyrics_content
+                or worker.result_sent
+            ):
+                self._pending_word_alignment = (file_path, lyrics_content)
+            return
+
+        self._pending_word_alignment = None
+        worker = WordAlignmentWorker(file_path, lyrics_content)
+        worker.signals.status.connect(self._on_word_alignment_status)
+        worker.signals.completed.connect(self._on_word_alignment_completed)
+        worker.signals.finished.connect(self._on_word_alignment_worker_finished)
+        self._word_alignment_worker = worker
+        self._word_alignment_pool.start(worker)
+
+    @pyqtSlot(str, str)
+    def _on_word_alignment_status(self, file_path, message):
+        if file_path == self._current_media_path:
+            self.statusbar.showMessage(message)
+
+    @pyqtSlot(str, str, str)
+    def _on_word_alignment_completed(self, file_path, aligned_content, error):
+        if file_path != self._current_media_path:
+            return
+
+        worker = self._word_alignment_worker
+        source_content = (
+            worker.source_content
+            if worker is not None and worker.audio_path == file_path
+            else None
+        )
+        pending = self._pending_word_alignment
+        if pending and pending[0] == file_path and pending[1] != source_content:
+            return
+        if self._lyrics_sync_active:
+            if source_content:
+                self._pending_word_alignment = (file_path, source_content)
+            return
+        if error:
+            if error != "Word alignment cancelled.":
+                self.statusbar.showMessage(f"Word alignment failed: {error}")
+            return
+        if not aligned_content:
+            self.statusbar.showMessage(
+                "No matching spoken words were found in the lyrics."
+            )
+            return
+        if not self.lyrics_engine.load_from_string(aligned_content):
+            self.statusbar.showMessage("Aligned word timings could not be loaded.")
+            return
+        if not self._save_lyrics_to_media(file_path, aligned_content):
+            if source_content:
+                self.lyrics_engine.load_from_string(source_content)
+            self.statusbar.showMessage(
+                self.lyrics_engine.last_persistence_error
+                or "Word timings could not be embedded in the media."
+            )
+            return
+        self.statusbar.showMessage(
+            "Lyrics aligned to speech and embedded in the media."
+        )
+
+    @pyqtSlot(str)
+    def _on_word_alignment_worker_finished(self, file_path):
+        worker = self._word_alignment_worker
+        if worker is not None and worker.audio_path == file_path:
+            self._word_alignment_worker = None
+        if self._lyrics_sync_active:
+            return
+        self._start_pending_word_alignment()
+
+    def _start_pending_word_alignment(self):
+        if self._lyrics_sync_active:
+            return
+        pending = self._pending_word_alignment
+        self._pending_word_alignment = None
+        if pending and pending[0] == self._current_media_path:
+            self._start_word_alignment(*pending)
+
+    def upload_and_sync_lyrics(self, initial_content=None):
+        if not self._current_media_path or not os.path.isfile(self._current_media_path):
+            QMessageBox.warning(self, "No track selected", "Load a track before syncing lyrics.")
+            return
+
+        if initial_content is None:
+            initial_content = self.lyrics_engine.find_or_extract_lyrics(
+                self._current_media_path
+            )
+            if not initial_content and self.lyrics_engine.has_lyrics():
+                initial_content = self._current_lyrics_as_lrc()
+
+        self._cancel_lyrics_fetch()
+        self._lyrics_pending_fetch = None
+        self._lyrics_sync_active = True
+        self._lyrics_sync_song_finished = False
+        dialog_parent = (
+            self._floating_video_window
+            if self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+            else self
+        )
+        dialog = LyricsSyncDialog(
+            dialog_parent,
+            self._current_media_path,
+            self._get_lyrics_sync_position,
+            initial_content,
+            start_playback=self._start_lyrics_sync_playback,
+            pause_playback=self._pause_lyrics_sync_playback,
+            is_song_done=self._is_lyrics_sync_song_done,
+        )
+        dialog.setStyleSheet(self.styleSheet())
+        dialog.check_online_requested.connect(
+            lambda: self.check_online_lyrics(dialog)
+        )
+        try:
+            result = dialog.exec()
+        finally:
+            self._lyrics_sync_active = False
+            if (
+                self._lyrics_worker is not None
+                and self._lyrics_worker.sync_dialog is dialog
+            ):
+                self._cancel_lyrics_fetch()
+
+        song_finished = self._lyrics_sync_song_finished
+        self._lyrics_sync_song_finished = False
+        if result != LyricsSyncDialog.DialogCode.Accepted:
+            if dialog._sync_started:
+                self._pause_lyrics_sync_playback()
+            if song_finished:
+                self._on_song_finished()
+            self._start_pending_word_alignment()
+            return
+
+        media_path = self._current_media_path
+        if not self.lyrics_engine.load_from_string(dialog.synced_lyrics):
+            QMessageBox.warning(self, "Invalid lyrics", "The synced lyrics could not be loaded.")
+            if song_finished:
+                self._on_song_finished()
+            return
+        if not self._save_lyrics_to_media(media_path, dialog.synced_lyrics):
+            QMessageBox.critical(
+                self,
+                "Could not save lyrics",
+                self.lyrics_engine.last_persistence_error or "Lyrics could not be saved.",
+            )
+            if song_finished:
+                self._on_song_finished()
+            return
+
+        self.lyrics_engine.timing_offset = 0
+        self.settings.setValue(self._lyrics_timing_setting_key(media_path), 0.0)
+
+        self.dashboard.set_timing_edit_available(True)
+        self.dashboard.set_current_lyric("")
+        self.dashboard.set_prev_lyric("")
+        self.dashboard.set_next_lyric("")
+        status = "Synced lyrics saved with the media."
+        if self.lyrics_engine.last_persistence_error:
+            status += " " + self.lyrics_engine.last_persistence_error
+        self.statusbar.showMessage(status)
+        if song_finished:
+            self._on_song_finished()
+        else:
+            self._start_word_alignment(media_path, dialog.synced_lyrics)
+
+    def _get_lyrics_sync_position(self):
+        if self._is_video_mode:
+            return max(0.0, float(self.video_engine.get_position()))
+        if self._audio_loaded:
+            return max(0.0, float(self.audio.get_position()))
+        return 0.0
+
+    def _is_media_playing(self):
+        return (
+            self.video_engine.is_playing
+            if self._is_video_mode
+            else self.audio.is_playing
+        )
+
+    def _start_lyrics_sync_playback(self):
+        self.seek_pending = None
+        if self._is_video_mode:
+            self.video_engine.seek(0)
+            if self._audio_loaded:
+                self.audio.seek(0)
+            if not self.video_engine.is_playing:
+                self.toggle_playback()
+        elif self._audio_loaded:
+            if not self.audio.is_playing:
+                self.toggle_playback()
+            self.audio.seek(0)
+
+    def _pause_lyrics_sync_playback(self):
+        if self._is_media_playing():
+            self.toggle_playback()
+
+    def _is_lyrics_sync_song_done(self):
+        if self._lyrics_sync_song_finished:
+            return True
+        duration = (
+            self.video_engine.duration
+            if self._is_video_mode
+            else self.audio.duration
+        )
+        if duration > 0 and self._get_lyrics_sync_position() >= duration - 0.1:
+            self._lyrics_sync_song_finished = True
+            return True
+        return False
+
+    @staticmethod
+    def _lyrics_timing_setting_key(file_path):
+        path_key = hashlib.sha256(
+            os.path.normcase(os.path.abspath(file_path)).encode("utf-8")
+        ).hexdigest()
+        return f"lyrics/timing_offsets/{path_key}"
+
+    def _current_lyrics_as_lrc(self):
+        lines = []
+        for time_ms, text in self.lyrics_engine.lyrics:
+            time_cs = max(0, round(time_ms / 10))
+            minutes, remainder = divmod(time_cs, 6000)
+            seconds, centiseconds = divmod(remainder, 100)
+            lines.append(f"[{minutes:02d}:{seconds:02d}.{centiseconds:02d}]{text}")
+        return "\n".join(lines)
+
+    def edit_lyrics_timing(self):
+        if not self.lyrics_engine.has_lyrics():
+            return
+
+        original_offset = self.lyrics_engine.timing_offset
+        dialog = LyricsTimingDialog(
+            self,
+            original_offset,
+            lambda value: setattr(self.lyrics_engine, "timing_offset", value),
+        )
+        if dialog.exec() != LyricsTimingDialog.DialogCode.Accepted:
+            return
+
+        if dialog.resync_requested:
+            self.lyrics_engine.timing_offset = original_offset
+            self.upload_and_sync_lyrics(self._current_lyrics_as_lrc())
+            return
+
+        self.lyrics_engine.timing_offset = dialog.timing_offset
+        self.settings.setValue(
+            self._lyrics_timing_setting_key(self._current_media_path),
+            dialog.timing_offset,
+        )
     
     def playlist_item_clicked(self, item):
         item_type = item.data(self.playlist_panel.TYPE_ROLE)
@@ -590,73 +1223,117 @@ class MainWindow(QMainWindow):
             if file_path and os.path.exists(file_path):
                 self.load_audio(file_path)
     
-    def _on_audio_extracted(self, audio_path):
-        """Handle extracted audio from video - now properly synchronized."""
-        if not audio_path or not os.path.exists(audio_path):
-            return
-        
-        # Load the extracted audio
-        if self.audio.load(audio_path):
-            self._audio_loaded = True
-            
-            # Set video's external clock to audio's position for sync
-            self.video_engine.set_external_clock(self.audio.get_position)
-            
-            # Update UI with audio duration
-            dm, ds = divmod(int(self.audio.duration), 60)
-            self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
-            
-            # If video is already playing, start audio
-            if self.video_engine.is_playing:
-                self.audio.play()
-        else:
-            self._audio_loaded = False
-            # No audio, use video's internal clock
-            self.video_engine.set_external_clock(None)
+    def _on_video_duration_changed(self, duration):
+        minutes, seconds = divmod(int(duration), 60)
+        self.dashboard.total_time.setText(f"{minutes:02d}:{seconds:02d}")
+
+    def _on_video_error(self, message):
+        self.statusbar.showMessage(f"Video playback error: {message}")
+        QMessageBox.warning(self, "Video playback error", message)
 
     def load_audio(self, file_path, autoplay=True):
-        # Stop everything first
+        if self._floating_video_window is not None:
+            self._return_video_to_main(show_main=False)
+
+        self._audio_load_generation += 1
+        request_id = self._audio_load_generation
+        self._audio_load_pool.clear()
+        self._audio_load_workers.clear()
         self.timer.stop()
         self.audio.stop()
         self.video_engine.stop()
-        self._is_video_mode = False
+        self._is_video_mode = VideoEngine.is_video_file(file_path)
         self._audio_loaded = False
+        self._audio_loading = False
         self._video_started = False
         self._audio_started = False
         self._cancel_lyrics_fetch()
         self._lyrics_pending_fetch = None
         self._current_media_path = file_path
+        self._pending_audio_autoplay = autoplay
         self._sync_offset = 0.0
+        self._song_finish_guard = False
+        self.seek_pending = None
+        self.new_cover_data = None
+        self.lyrics_engine.lyrics = []
+        self.lyrics_engine.word_timings = []
+        self.lyrics_engine.current_index = -1
+        self.lyrics_engine.timing_offset = self.settings.value(
+            self._lyrics_timing_setting_key(file_path),
+            0.0,
+            type=float,
+        )
+        self.dashboard.set_timing_edit_available(self._is_video_mode)
+        self.dashboard.set_loading_state(True)
+        self.dashboard.set_current_lyric("")
+        self.dashboard.set_prev_lyric("")
+        self.dashboard.set_next_lyric("")
+        self.floating_lyrics.clear_lyrics()
+        self.video_widget.clear()
+        self.dashboard.total_time.setText("00:00")
+        self.dashboard.current_time.setText("00:00")
+        self.dashboard.progress_slider.setValue(0)
+        self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+        self.setWindowTitle(f"Nyimbo - Loading {os.path.basename(file_path)}")
+        self.statusbar.showMessage(f"Loading {os.path.basename(file_path)}...")
 
-        audio_file_path = file_path
-        display_name = os.path.basename(file_path)
-
-        # Check if it's a video file
         if VideoEngine.is_video_file(file_path):
-            self._is_video_mode = True
             if not self.video_engine.load(file_path):
+                self.dashboard.set_loading_state(False)
                 QMessageBox.critical(self, "Error", "Could not load video file.")
                 return
-            
-            # Audio will be loaded when extracted signal fires
-            extracted_audio = self.video_engine.get_audio_path()
-            if extracted_audio and os.path.exists(extracted_audio):
-                if self.audio.load(extracted_audio):
-                    self._audio_loaded = True
-                    self.video_engine.set_external_clock(self.audio.get_position)
-            else:
-                # No audio yet, wait for extraction
-                self.video_engine.set_external_clock(None)
-            
-            display_name = os.path.basename(self.video_engine.video_path)
-        else:
-            # Audio file
-            self._audio_loaded = self.audio.load(file_path)
-            if not self._audio_loaded:
-                QMessageBox.critical(self, "Error", "Could not load audio file.")
-                return
-            self.video_engine.set_external_clock(self.audio.get_position)
+            self._finish_media_load(file_path, autoplay)
+            return
 
+        self.content_stack.setCurrentIndex(0)
+        self.dashboard.song_info.show()
+        self.dashboard.title_label.setText(os.path.basename(file_path))
+        self.dashboard.artist_label.clear()
+        self.playlist_panel.set_playing_path(file_path)
+        self.dashboard.cover_label.setPixmap(
+            QPixmap(resource_path("assets/icons/song.png")).scaled(
+                56,
+                56,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        worker = AudioDecodeWorker(request_id, file_path)
+        self._audio_loading = True
+        worker.signals.completed.connect(self._on_audio_decoded)
+        self._audio_load_workers[request_id] = worker
+        self._audio_load_pool.start(worker)
+
+    @pyqtSlot(int, str, object, str)
+    def _on_audio_decoded(self, request_id, file_path, decoded, error):
+        self._audio_load_workers.pop(request_id, None)
+        if (
+            request_id != self._audio_load_generation
+            or file_path != self._current_media_path
+        ):
+            return
+        self._audio_loading = False
+        if error:
+            self.dashboard.set_loading_state(False)
+            self.dashboard.set_current_lyric("Could not load audio file")
+            self.statusbar.showMessage(f"Could not load audio: {error}")
+            QMessageBox.critical(self, "Error", "Could not load audio file.")
+            return
+
+        self._audio_loaded = self.audio.load_decoded(file_path, decoded)
+        if not self._audio_loaded:
+            self.dashboard.set_loading_state(False)
+            self.dashboard.set_current_lyric("Could not load audio file")
+            self.statusbar.showMessage("Could not initialize audio playback.")
+            QMessageBox.critical(self, "Error", "Could not load audio file.")
+            return
+        self._finish_media_load(file_path, self._pending_audio_autoplay)
+
+    def _finish_media_load(self, file_path, autoplay):
+        display_name = os.path.basename(file_path)
+        if self._is_video_mode:
+            display_name = os.path.basename(self.video_engine.video_path)
+        self.content_stack.setCurrentIndex(1 if self._is_video_mode else 0)
         self.playlist_panel.set_playing_path(file_path)
 
         # Get artist/title for lyrics
@@ -666,8 +1343,18 @@ class MainWindow(QMainWindow):
         guessed_artist, guessed_title = self.lyrics_engine.guess_artist_title(file_path)
         artist = tagged_artist or guessed_artist
         title = tagged_title or guessed_title
-        self.dashboard.title_label.setText(title or display_name)
-        self.dashboard.artist_label.setText(artist or "")
+        self._current_artist = artist or ""
+        self._current_title = title or ""
+        if self._is_video_mode:
+            self.dashboard.song_info.hide()
+            self.dashboard.cover_label.clear()
+            self.dashboard.title_label.clear()
+            self.dashboard.artist_label.clear()
+        else:
+            self.dashboard.song_info.show()
+            self.dashboard.title_label.setText(title or display_name)
+            self.dashboard.artist_label.setText(artist or "")
+            self._load_cover_art(file_path)
 
         # Update duration
         if self._audio_loaded:
@@ -677,21 +1364,8 @@ class MainWindow(QMainWindow):
         
         self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
         self.setWindowTitle(f"Nyimbo - {display_name}")
-
-        if not self._is_video_mode:
-            self._load_cover_art(file_path)
         self.new_cover_data = None
-
-        # Reset lyrics
-        self.lyrics_engine.lyrics = []
-        self.lyrics_engine.current_index = -1
-        self.lyrics_engine.timing_offset = 0
-        self.dashboard.set_current_lyric("")
-        self.dashboard.set_prev_lyric("")
-        self.dashboard.set_next_lyric("")
-        self.video_widget.clear()
-
-        self._song_finish_guard = False
+        self.dashboard.set_loading_state(False)
         
         if autoplay:
             self._start_playback()
@@ -702,7 +1376,9 @@ class MainWindow(QMainWindow):
         lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
         if lrc_content and lrc_content.strip():
             self.lyrics_engine.load_from_string(lrc_content)
+            self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
             self.statusbar.showMessage("Loaded lyrics")
+            self._start_word_alignment(file_path, lrc_content)
             return
 
         if autoplay and self._is_video_mode:
@@ -711,17 +1387,19 @@ class MainWindow(QMainWindow):
             self.statusbar.showMessage(f"Searching lyrics for: {artist or '?'} - {title or display_name}...")
             self._start_lyrics_autofetch(file_path, artist, title)
         elif autoplay and not self._is_video_mode:
+            self.dashboard.set_current_lyric("Searching lyrics online...")
             self._start_lyrics_autofetch(file_path, artist, title)
         else:
             self._lyrics_pending_fetch = (file_path, artist, title)
+            self.dashboard.set_current_lyric("Lyrics Not Found")
 
     def _start_playback(self):
         """Start both audio and video with proper synchronization."""
         if self._is_video_mode:
-            # Start video
-            self.video_engine.play()
             self.content_stack.setCurrentIndex(1)
-            
+            self.video_widget.show()
+            self.video_engine.play()
+
             # Start audio immediately if loaded, otherwise wait
             if self._audio_loaded and self.audio.is_playing == False:
                 self.audio.play()
@@ -740,15 +1418,55 @@ class MainWindow(QMainWindow):
                 self._audio_started = True
 
     def show_lyrics_view(self):
-        self.content_stack.setCurrentIndex(0)
+        self.content_stack.setCurrentIndex(1 if self._is_video_mode else 0)
 
     def _start_lyrics_autofetch(self, file_path, artist, title):
         self._start_lyrics_worker(file_path, artist, title)
 
-    def _start_lyrics_worker(self, file_path, artist, title, manual=False):
+    def check_online_lyrics(self, dialog):
+        file_path = self._current_media_path
+        if not file_path:
+            dialog.set_online_lookup_result(error="No track is selected.")
+            return
+        artist, title = self._current_artist, self._current_title
+        if not artist or not title:
+            guessed_artist, guessed_title = self.lyrics_engine.guess_artist_title(
+                file_path
+            )
+            artist = artist or guessed_artist
+            title = title or guessed_title
+        if not title:
+            dialog.set_online_lookup_result(error="Add the song title before searching.")
+            return
+        self._start_lyrics_worker(
+            file_path,
+            artist,
+            title,
+            force=True,
+            persist=False,
+            sync_dialog=dialog,
+        )
+
+    def _start_lyrics_worker(
+        self,
+        file_path,
+        artist,
+        title,
+        manual=False,
+        force=False,
+        persist=False,
+        sync_dialog=None,
+    ):
         self._cancel_lyrics_fetch()
         worker = LyricsFetchWorker(
-            self.lyrics_engine, file_path, artist, title, manual=manual
+            self.lyrics_engine,
+            file_path,
+            artist,
+            title,
+            manual=manual,
+            force=force,
+            persist=persist,
+            sync_dialog=sync_dialog,
         )
         self._lyrics_worker = worker
         self._lyrics_workers.add(worker)
@@ -773,10 +1491,17 @@ class MainWindow(QMainWindow):
         if worker.file_path != self._current_media_path:
             worker.deleteLater()
             return
+        if worker.sync_dialog is not None:
+            error = str(worker.error) if worker.error is not None else None
+            if not worker.content and not error:
+                error = self.lyrics_engine.last_error
+            worker.sync_dialog.set_online_lookup_result(worker.content, error)
+            worker.deleteLater()
+            return
         if worker.error is not None:
             error = f"Lyrics search failed: {worker.error}"
             self.statusbar.showMessage(error)
-            self.dashboard.set_current_lyric(error)
+            self.dashboard.set_lyrics_not_found()
         elif worker.manual:
             self._on_manual_lyrics_fetch_finished(
                 worker.file_path, worker.content, worker.artist, worker.title
@@ -792,20 +1517,54 @@ class MainWindow(QMainWindow):
             return
         if content and content.strip():
             self.lyrics_engine.load_from_string(content)
-            self.statusbar.showMessage("Lyrics found and embedded!")
+            saved = self._save_lyrics_to_media(file_path, content)
+            self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
+            self.dashboard.set_current_lyric("")
+            status = (
+                "Lyrics found and saved."
+                if saved
+                else "Lyrics found, but could not be embedded in the media."
+            )
+            if self.lyrics_engine.last_persistence_error:
+                status += " " + self.lyrics_engine.last_persistence_error
+            self.statusbar.showMessage(status)
+            if saved:
+                self._start_word_alignment(file_path, content)
         else:
             reason = self.lyrics_engine.last_error
             if reason:
                 self.statusbar.showMessage(reason)
+            if self._lyrics_sync_active:
+                self.dashboard.set_lyrics_not_found()
+                return
             self._prompt_manual_lyrics(file_path, artist, title)
 
     def _prompt_manual_lyrics(self, file_path, artist, title):
         if file_path != self._current_media_path:
             return
         self.statusbar.showMessage("No lyrics found automatically")
+        self.dashboard.set_lyrics_not_found()
         prompt = MetadataPrompt(self, file_path, artist, title)
         if prompt.exec() == MetadataPrompt.DialogCode.Accepted:
-            if prompt.accepted:
+            if prompt.sync_requested:
+                self.upload_and_sync_lyrics()
+            elif prompt.imported_lyrics is not None:
+                if not self.lyrics_engine.load_from_string(prompt.imported_lyrics):
+                    QMessageBox.warning(self, "Invalid lyrics", "The lyrics file could not be parsed.")
+                elif not self._save_lyrics_to_media(file_path, prompt.imported_lyrics):
+                    QMessageBox.critical(
+                        self,
+                        "Could not save lyrics",
+                        self.lyrics_engine.last_persistence_error or "Lyrics could not be embedded in the media file.",
+                    )
+                else:
+                    self.dashboard.set_timing_edit_available(True)
+                    self.dashboard.set_current_lyric("")
+                    self.statusbar.showMessage("Lyrics imported and embedded in the media.")
+                    self._start_word_alignment(
+                        file_path, prompt.imported_lyrics
+                    )
+            elif prompt.accepted:
                 artist, title = prompt.get_artist_title()
                 self.statusbar.showMessage(f"Searching lyrics for: {artist} - {title}")
                 self.dashboard.set_current_lyric("Searching lyrics online...")
@@ -814,25 +1573,40 @@ class MainWindow(QMainWindow):
                 lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
                 if lrc_content:
                     self.lyrics_engine.load_from_string(lrc_content)
-                    self.statusbar.showMessage("Imported lyrics embedded!")
+                    self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
+                    self.dashboard.set_current_lyric("")
+                    self.statusbar.showMessage("Imported lyrics loaded.")
+                    self._start_word_alignment(file_path, lrc_content)
                 else:
-                    self.dashboard.set_current_lyric("No lyrics found")
+                    self.dashboard.set_lyrics_not_found()
         else:
-            self.dashboard.set_current_lyric("No lyrics loaded")
+            self.dashboard.set_lyrics_not_found()
 
     def _start_manual_lyrics_fetch(self, file_path, artist, title):
-        self._start_lyrics_worker(file_path, artist, title, manual=True)
+        self._start_lyrics_worker(file_path, artist, title, manual=True, force=True)
 
     def _on_manual_lyrics_fetch_finished(self, file_path, content, artist, title):
         if file_path != self._current_media_path:
             return
         if content and content.strip():
             self.lyrics_engine.load_from_string(content)
-            self.statusbar.showMessage("Lyrics downloaded and embedded!")
+            saved = self._save_lyrics_to_media(file_path, content)
+            self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
+            self.dashboard.set_current_lyric("")
+            status = (
+                "Lyrics downloaded and saved."
+                if saved
+                else "Lyrics downloaded, but could not be embedded in the media."
+            )
+            if self.lyrics_engine.last_persistence_error:
+                status += " " + self.lyrics_engine.last_persistence_error
+            self.statusbar.showMessage(status)
+            if saved:
+                self._start_word_alignment(file_path, content)
         else:
             reason = self.lyrics_engine.last_error or "No lyrics found online"
             self.statusbar.showMessage(reason)
-            self.dashboard.set_current_lyric(reason)
+            self.dashboard.set_lyrics_not_found()
     
     def _read_tagged_title_artist(self, file_path):
         try:
@@ -843,8 +1617,19 @@ class MainWindow(QMainWindow):
                     title = str(audio.tags.get('TIT2', '')).strip()
                     artist = str(audio.tags.get('TPE1', '')).strip()
                     return artist, title
+            elif ext == '.wav':
+                audio = WAVE(file_path)
+                if audio.tags:
+                    title = str(audio.tags.get('TIT2', '')).strip()
+                    artist = str(audio.tags.get('TPE1', '')).strip()
+                    return artist, title
             elif ext == '.flac':
                 audio = FLAC(file_path)
+                title = (audio.get('title', [''])[0] or '').strip()
+                artist = (audio.get('artist', [''])[0] or '').strip()
+                return artist, title
+            elif ext == '.ogg':
+                audio = OggVorbis(file_path)
                 title = (audio.get('title', [''])[0] or '').strip()
                 artist = (audio.get('artist', [''])[0] or '').strip()
                 return artist, title
@@ -887,6 +1672,16 @@ class MainWindow(QMainWindow):
         self.dashboard.cover_label.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     
     def toggle_playback(self):
+        if self._audio_loading:
+            self._pending_audio_autoplay = not self._pending_audio_autoplay
+            icon_name = (
+                "pause.png" if self._pending_audio_autoplay else "play.png"
+            )
+            self.header.set_play_icon(
+                QIcon(resource_path(f"assets/icons/{icon_name}"))
+            )
+            return
+
         if self._is_video_mode:
             if self.video_engine.is_playing:
                 # Pause
@@ -954,6 +1749,10 @@ class MainWindow(QMainWindow):
                     self._start_lyrics_autofetch(file_path, artist, title)
     
     def stop_playback(self):
+        self._audio_load_generation += 1
+        self._audio_loading = False
+        self._audio_load_pool.clear()
+        self._audio_load_workers.clear()
         self.timer.stop()
         self.audio.stop()
         self.video_engine.stop()
@@ -962,6 +1761,8 @@ class MainWindow(QMainWindow):
         self._video_started = False
         self._audio_started = False
         self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+        self.floating_lyrics.clear_lyrics()
+        self.floating_lyrics.hide()
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.current_time.setText("00:00")
         self.dashboard.set_prev_lyric("")
@@ -1022,6 +1823,7 @@ class MainWindow(QMainWindow):
     
     def change_volume(self, value):
         self.audio.set_volume(value / 100)
+        self.video_engine.set_volume(value / 100)
         icons = {0: "muted", 30: "low", 70: "medium"}
         icon = "high"
         for t, n in icons.items():
@@ -1029,7 +1831,9 @@ class MainWindow(QMainWindow):
         self.header.set_volume_icon(QIcon(resource_path(f"assets/icons/audio-volume-{icon}.png")))
     
     def change_font_size(self, size):
+        size = max(12, min(48, int(size)))
         self.dashboard.set_lyric_font_size(size)
+        self.settings.setValue("lyrics/font_size", size)
     
     def _on_video_finished(self):
         self._on_song_finished()
@@ -1039,10 +1843,17 @@ class MainWindow(QMainWindow):
         if not self.lyrics_engine.has_lyrics():
             return
         current, idx = self.lyrics_engine.get_current_lyric(position * 1000)
-        self.video_widget.update_lyrics(current if (current and idx >= 0) else "")
+        active_word = self.lyrics_engine.get_current_word_index(
+            position * 1000, idx
+        )
+        self.video_widget.update_lyrics(
+            current if (current and idx >= 0) else "",
+            active_word_index=active_word,
+        )
     
     def update_playback(self):
         """Update UI during playback with proper sync."""
+        self._update_playback_timer_rate()
         if self._is_video_mode:
             if not self.video_engine.is_playing:
                 return
@@ -1061,6 +1872,14 @@ class MainWindow(QMainWindow):
             if pos >= self.video_engine.duration:
                 self._on_song_finished()
                 return
+
+        if (
+            self._is_video_mode
+            and self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+            and not self.video_recorder.is_recording
+        ):
+            return
 
         # Update position display
         pos_ms = pos * 1000
@@ -1086,7 +1905,12 @@ class MainWindow(QMainWindow):
                 nxt_text = self.lyrics_engine.get_next(idx) or ""
 
                 if not self._is_video_mode:
-                    self.dashboard.animate_lyrics(current_text, prev_text, nxt_text)
+                    active_word = self.lyrics_engine.get_current_word_index(
+                        pos_ms, idx
+                    )
+                    self.dashboard.animate_lyrics(
+                        current_text, prev_text, nxt_text, active_word
+                    )
                     
                 if hasattr(self, 'floating_lyrics') and self.floating_lyrics.isVisible():
                     self.floating_lyrics.update_lyrics(current_text, prev_text, nxt_text)
@@ -1095,23 +1919,27 @@ class MainWindow(QMainWindow):
             self.video_recorder.write_frame(current_text, prev_text, nxt_text, position_seconds=pos)
 
     def _on_song_finished(self):
+        if self._lyrics_sync_active:
+            self._lyrics_sync_song_finished = True
+            return
         if self._song_finish_guard:
             return
         self._song_finish_guard = True
         self.timer.stop()
-        self.audio.stop()
-        self.video_engine.stop()
+        self.floating_lyrics.clear_lyrics()
 
         if self.repeat_mode == 1:
             self._song_finish_guard = False
-            if self._audio_loaded:
-                self.audio.seek(0)
             if self._is_video_mode:
                 self.video_engine.seek(0)
                 self.video_engine.play()
+            elif self._audio_loaded:
+                self.audio.seek(0)
             self.timer.start()
             return
 
+        self.audio.stop()
+        self.video_engine.stop()
         self._advance_to_next(auto=True)
 
     def dragEnterEvent(self, event):
@@ -1135,85 +1963,62 @@ class MainWindow(QMainWindow):
             self.load_audio(first_to_load)
 
     def prev_song(self):
-        playlist = self.playlist_panel.get_list()
-        count = playlist.count()
-        if count == 0:
+        paths = self.playlist_panel.get_playable_paths()
+        if not paths:
             return
-        current_row = playlist.currentRow()
-        if current_row <= 0:
+        try:
+            current_index = paths.index(self._current_media_path)
+        except ValueError:
             return
-        prev_row = current_row - 1
-        while prev_row >= 0:
-            item = playlist.item(prev_row)
-            item_type = item.data(self.playlist_panel.TYPE_ROLE)
-            if item_type in ('song', 'single'):
-                file_path = item.data(self.playlist_panel.PATH_ROLE)
-                if file_path and os.path.exists(file_path):
-                    playlist.setCurrentRow(prev_row)
-                    self.load_audio(file_path)
-                    return
-            prev_row -= 1
+        for previous_index in range(current_index - 1, -1, -1):
+            file_path = paths[previous_index]
+            if os.path.exists(file_path):
+                self.load_audio(file_path)
+                return
 
     def next_song(self):
         self._advance_to_next(auto=False)
 
     def _advance_to_next(self, auto: bool):
-        playlist = self.playlist_panel.get_list()
-        count = playlist.count()
-        if count == 0:
+        paths = self.playlist_panel.get_playable_paths()
+        count = len(paths)
+        if not count:
             if auto:
                 self.stop_playback()
             return
-        current_row = playlist.currentRow()
+
+        try:
+            current_index = paths.index(self._current_media_path)
+        except ValueError:
+            current_index = -1
+
         if self.shuffle_mode and count > 1:
-            next_row = self._next_shuffle_row(current_row, count)
-            if next_row is not None:
-                playlist.setCurrentRow(next_row)
-                item = playlist.item(next_row)
-                item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                if item_type in ('song', 'single'):
-                    file_path = item.data(self.playlist_panel.PATH_ROLE)
-                    if file_path and os.path.exists(file_path):
-                        self.load_audio(file_path)
-                        return
+            for _ in range(count):
+                next_index = self._next_shuffle_row(current_index, count)
+                if next_index is None:
+                    break
+                file_path = paths[next_index]
+                if os.path.exists(file_path):
+                    self.load_audio(file_path)
+                    return
         else:
-            next_row = current_row + 1
-            while next_row < count:
-                item = playlist.item(next_row)
-                item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                if item_type in ('song', 'single'):
-                    file_path = item.data(self.playlist_panel.PATH_ROLE)
-                    if file_path and os.path.exists(file_path):
-                        playlist.setCurrentRow(next_row)
-                        self.load_audio(file_path)
-                        return
-                next_row += 1
-            if self.repeat_mode == 2 and count > 0:
-                next_row = 0
-                while next_row < count:
-                    item = playlist.item(next_row)
-                    item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                    if item_type in ('song', 'single'):
-                        file_path = item.data(self.playlist_panel.PATH_ROLE)
-                        if file_path and os.path.exists(file_path):
-                            playlist.setCurrentRow(next_row)
-                            self.load_audio(file_path)
-                            return
-                    next_row += 1
-            if auto:
+            start_index = current_index + 1
+            indices = list(range(start_index, count))
+            if self.repeat_mode == 2:
+                indices.extend(range(0, start_index))
+            for next_index in indices:
+                file_path = paths[next_index]
+                if os.path.exists(file_path):
+                    self.load_audio(file_path)
+                    return
+        if auto:
+            if self.repeat_mode != 2:
                 self.stop_playback()
 
     def _next_shuffle_row(self, current_row: int, count: int):
         if not self._shuffle_bag:
             import random
-            playlist = self.playlist_panel.get_list()
-            playable_rows = []
-            for i in range(count):
-                item = playlist.item(i)
-                item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                if item_type in ('song', 'single'):
-                    playable_rows.append(i)
-            self._shuffle_bag = [i for i in playable_rows if i != current_row]
+            self._shuffle_bag = [i for i in range(count) if i != current_row]
             random.shuffle(self._shuffle_bag)
             if not self._shuffle_bag:
                 return None
@@ -1252,11 +2057,31 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
     
     def closeEvent(self, event):
+        if (
+            self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+        ):
+            self._save_session()
+            self._main_hidden_for_video_popout = True
+            self.hide()
+            QTimer.singleShot(
+                0, self._floating_video_window._force_show_unminimized
+            )
+            self._sync_floating_lyrics_visibility()
+            event.ignore()
+            return
+
         self._save_session()
         self.floating_lyrics.close()
         self.timer.stop()
+        self._audio_load_generation += 1
+        self._audio_load_pool.clear()
+        self._audio_load_workers.clear()
         self.video_engine.cleanup()
         self._cancel_lyrics_fetch()
+        if self._word_alignment_worker is not None:
+            self._word_alignment_worker.cancel()
+        self._pending_word_alignment = None
         for worker in tuple(self._lyrics_workers):
             worker.requestInterruption()
             worker.wait()
@@ -1264,20 +2089,12 @@ class MainWindow(QMainWindow):
         event.accept()
 
     def _save_session(self):
-        playlist = self.playlist_panel.get_list()
-        paths = []
-        for i in range(playlist.count()):
-            item = playlist.item(i)
-            if item:
-                item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                if item_type == 'single':
-                    paths.append(item.data(self.playlist_panel.PATH_ROLE))
-                elif item_type == 'album':
-                    album = item.data(self.playlist_panel.ALBUM_ROLE)
-                    if album:
-                        paths.append(album['path'])
-        self.settings.setValue("playlist/paths", paths)
-        self.settings.setValue("playlist/current_row", playlist.currentRow())
+        self.settings.setValue(
+            "playlist/paths", self.playlist_panel.get_session_paths()
+        )
+        self.settings.setValue(
+            "playlist/current_path", self._current_media_path or ""
+        )
         self.settings.setValue("playback/volume", self.header.volume_slider.value())
         self.settings.setValue("playback/repeat_mode", self.repeat_mode)
         self.settings.setValue("playback/shuffle_mode", self.shuffle_mode)
@@ -1304,14 +2121,6 @@ class MainWindow(QMainWindow):
         geometry = self.settings.value("ui/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        playlist = self.playlist_panel.get_list()
-        count = playlist.count()
-        if count:
-            row = self.settings.value("playlist/current_row", 0, type=int)
-            row = max(0, min(row, count - 1))
-            playlist.setCurrentRow(row)
-            item = playlist.currentItem()
-            if item:
-                item_type = item.data(self.playlist_panel.TYPE_ROLE)
-                if item_type in ('song', 'single'):
-                    self.load_audio(item.data(self.playlist_panel.PATH_ROLE), autoplay=False)
+        current_path = self.settings.value("playlist/current_path", "", type=str)
+        if current_path and os.path.isfile(current_path):
+            self.load_audio(current_path, autoplay=False)

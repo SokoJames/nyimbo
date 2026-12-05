@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
+from config.themes import get_theme
 
 
 class MetadataPrompt(QDialog):
@@ -15,13 +16,15 @@ class MetadataPrompt(QDialog):
         self.artist = guessed_artist
         self.title = guessed_title
         self.accepted = False
+        self.sync_requested = False
+        self.imported_lyrics = None
         
         self._setup_ui()
         self._apply_theme()
     
     def _setup_ui(self):
         self.setWindowTitle("Lyrics Not Found")
-        self.setMinimumSize(450, 250)
+        self.setMinimumSize(620, 250)
         self.setModal(True)
         
         layout = QVBoxLayout(self)
@@ -29,7 +32,7 @@ class MetadataPrompt(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         
         # Header
-        header = QLabel("No synced lyrics found")
+        header = QLabel("Lyrics Not Found")
         header.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(header)
@@ -73,41 +76,34 @@ class MetadataPrompt(QDialog):
         self.import_btn.clicked.connect(self._on_import)
         self.import_btn.setMinimumHeight(35)
         
+        self.sync_btn = QPushButton("Upload & Sync...")
+        self.sync_btn.clicked.connect(self._on_sync)
+        self.sync_btn.setMinimumHeight(35)
+
         self.skip_btn = QPushButton("Skip")
         self.skip_btn.clicked.connect(self.reject)
         self.skip_btn.setMinimumHeight(35)
         
         btn_layout.addWidget(self.search_btn)
         btn_layout.addWidget(self.import_btn)
+        btn_layout.addWidget(self.sync_btn)
         btn_layout.addWidget(self.skip_btn)
         layout.addLayout(btn_layout)
     
     def _apply_theme(self):
         parent = self.parent()
-        if parent and hasattr(parent, 'dark_mode'):
-            dark = parent.dark_mode
-        else:
-            dark = True
-        
-        if dark:
-            bg = "#1a1a1a"
-            surface = "#252525"
-            text = "#e0e0e0"
-            accent = "#4CAF50"
-            border = "#333333"
-            input_bg = "#2d2d2d"
-            hover = "#353535"
-        else:
-            bg = "#f5f5f5"
-            surface = "#ffffff"
-            text = "#333333"
-            accent = "#0078d4"
-            border = "#d0d0d0"
-            input_bg = "#ffffff"
-            hover = "#e0e0e0"
+        dark = parent.dark_mode if parent and hasattr(parent, "dark_mode") else True
+        theme = get_theme("Dark" if dark else "Light")
+        bg = theme["bg"]
+        surface = theme["surface"]
+        text = theme["text"]
+        accent = theme["accent"]
+        border = theme["border"]
+        input_bg = theme["input_bg"]
+        hover = theme["hover"]
         
         self.setStyleSheet(f"""
-            QDialog {{ background-color: {bg}; }}
+            QDialog, QMessageBox {{ background-color: {bg}; color: {text}; }}
             QLabel {{ color: {text}; background: transparent; }}
             QLineEdit {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 8px 12px; font-size: 13px; }}
             QLineEdit:focus {{ border-color: {accent}; }}
@@ -127,6 +123,10 @@ class MetadataPrompt(QDialog):
         
         self.accepted = True
         self.accept()
+
+    def _on_sync(self):
+        self.sync_requested = True
+        self.accept()
     
     def _on_import(self):
         from PyQt6.QtWidgets import QFileDialog
@@ -138,11 +138,12 @@ class MetadataPrompt(QDialog):
             "Lyrics Files (*.lrc *.txt);;All Files (*)"
         )
         if file_path:
-            # Copy the file next to the audio
-            import shutil
-            base = os.path.splitext(self.file_path)[0]
-            dest = base + '.lrc'
-            shutil.copy2(file_path, dest)
+            try:
+                with open(file_path, "r", encoding="utf-8-sig") as lyrics_file:
+                    self.imported_lyrics = lyrics_file.read()
+            except OSError as exc:
+                QMessageBox.warning(self, "Could not read lyrics", str(exc))
+                return
             self.accept()
     
     def get_artist_title(self):

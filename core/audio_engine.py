@@ -11,8 +11,32 @@ import threading
 import numpy as np
 import sounddevice as sd
 import miniaudio
+from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
 from core.equalizer import Equalizer
+
+
+class AudioDecodeSignals(QObject):
+    completed = pyqtSignal(int, str, object, str)
+
+
+class AudioDecodeWorker(QRunnable):
+    def __init__(self, request_id, file_path):
+        super().__init__()
+        self.request_id = request_id
+        self.file_path = file_path
+        self.signals = AudioDecodeSignals()
+
+    def run(self):
+        try:
+            decoded = AudioEngine.decode_file(self.file_path)
+            self.signals.completed.emit(
+                self.request_id, self.file_path, decoded, ""
+            )
+        except Exception as exc:
+            self.signals.completed.emit(
+                self.request_id, self.file_path, None, str(exc)
+            )
 
 
 class AudioEngine:
@@ -41,21 +65,29 @@ class AudioEngine:
 
     # -- loading -------------------------------------------------------
 
-    def load(self, file_path: str) -> bool:
-        # Decode and open the new stream fully before touching any existing
-        # state, so a failure here (bad file, device error, etc.) leaves
-        # whatever was previously loaded and playing completely untouched.
-        try:
-            decoded = miniaudio.decode_file(
-                file_path,
-                output_format=miniaudio.SampleFormat.FLOAT32,
-                nchannels=2,
-            )
-            samples = np.frombuffer(decoded.samples, dtype=np.float32)
-            channels = decoded.nchannels or 2
-            samples = samples.reshape(-1, channels).copy()
-            samplerate = decoded.sample_rate
+    @staticmethod
+    def decode_file(file_path):
+        decoded = miniaudio.decode_file(
+            file_path,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=2,
+        )
+        samples = np.frombuffer(decoded.samples, dtype=np.float32)
+        channels = decoded.nchannels or 2
+        samples = samples.reshape(-1, channels).copy()
+        return samples, decoded.sample_rate, channels
 
+    def load(self, file_path: str) -> bool:
+        try:
+            decoded = self.decode_file(file_path)
+        except Exception as e:
+            print(f"Error loading audio file '{file_path}': {e}")
+            return False
+        return self.load_decoded(file_path, decoded)
+
+    def load_decoded(self, file_path, decoded):
+        samples, samplerate, channels = decoded
+        try:
             new_stream = sd.OutputStream(
                 samplerate=samplerate,
                 channels=channels,
@@ -69,7 +101,6 @@ class AudioEngine:
             print(f"Error loading audio file '{file_path}': {e}")
             return False
 
-        # From here on nothing can fail, so it's safe to commit the new state.
         self._teardown_stream()
         with self._lock:
             self._samples = samples

@@ -1,36 +1,126 @@
-from PyQt6.QtWidgets import QWidget, QLabel, QVBoxLayout
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QPixmap, QPainter, QColor, QFont
-from core.utils import resource_path
+import re
+from functools import lru_cache
+
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QToolButton
+from PyQt6.QtCore import Qt, QTimer, QEvent, QPoint, QRect, QSize, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+)
+from PyQt6.QtMultimediaWidgets import QVideoWidget
+
+
+@lru_cache(maxsize=24)
+def outlined_icon(kind, foreground="#ffffff", outline="#000000"):
+    paths = {
+        "popout": [
+            [(3, 8), (16, 8), (16, 21), (3, 21), (3, 8)],
+            [(10, 15), (21, 4), (14, 4)],
+            [(21, 4), (21, 11)],
+        ],
+        "return": [
+            [(3, 8), (16, 8), (16, 21), (3, 21), (3, 8)],
+            [(20, 13), (13, 13), (13, 6)],
+            [(13, 6), (10, 9)],
+            [(13, 6), (16, 9)],
+        ],
+        "fullscreen": [
+            [(8, 4), (4, 4), (4, 8)],
+            [(16, 4), (20, 4), (20, 8)],
+            [(4, 16), (4, 20), (8, 20)],
+            [(20, 16), (20, 20), (16, 20)],
+        ],
+        "exit_fullscreen": [
+            [(4, 8), (8, 8), (8, 4)],
+            [(16, 4), (16, 8), (20, 8)],
+            [(8, 16), (8, 20), (4, 20)],
+            [(20, 16), (16, 16), (16, 20)],
+        ],
+        "edit": [
+            [(5, 18), (16, 7), (21, 12), (10, 23), (5, 23), (5, 18)],
+            [(14, 9), (19, 14)],
+        ],
+    }[kind]
+
+    pixmap = QPixmap(48, 48)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(2, 2)
+
+    for points in paths:
+        path = QPainterPath()
+        path.moveTo(*points[0])
+        for point in points[1:]:
+            path.lineTo(*point)
+        painter.setPen(
+            QPen(
+                QColor(outline),
+                3.2,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.drawPath(path)
+        painter.setPen(
+            QPen(
+                QColor(foreground),
+                1.6,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.drawPath(path)
+
+    painter.end()
+    return QIcon(pixmap)
 
 
 class VideoCaptionOverlay(QWidget):
-    """Single-line caption overlay for video playback - styled like a
-    standard video subtitle/caption bar (one current line, centered near the
-    bottom), not the previous/current/next lyric stack used in the main
-    lyrics panel.
-    """
+    """Responsive subtitle overlay, sized to the visible video frame."""
+
+    WORD_PATTERN = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         self.current_text = ""
+        self.active_word_index = -1
         self._opacity = 0.0
         self._fade_timer = QTimer()
         self._fade_timer.timeout.connect(self._update_fade)
         self._fade_timer.setInterval(16)  # ~60fps
 
-    def set_caption(self, text):
+    def set_caption(self, text, active_word_index=-1):
         """Update the caption text, with a quick fade-in on change."""
         text = text or ""
-        if text != self.current_text:
+        text_changed = text != self.current_text
+        word_changed = active_word_index != self.active_word_index
+        if text_changed:
             self.current_text = text
             self._opacity = 0.0 if text else 1.0
             if text:
                 self._fade_timer.start()
+        self.active_word_index = active_word_index
+        if text and (text_changed or not self.isVisible()):
+            if self.parentWidget():
+                self.parentWidget()._sync_caption_overlay()
+            else:
+                self.show()
+        if text_changed or word_changed:
             self.update()
+        if not text:
+            self.hide()
 
     def _update_fade(self):
         if self._opacity < 1.0:
@@ -40,44 +130,192 @@ class VideoCaptionOverlay(QWidget):
             self._fade_timer.stop()
 
     def paintEvent(self, event):
-        """Draw a single caption line - plain text (no background bar), with
-        a dark outline around the glyphs so it stays readable over any video
-        content instead of relying on a background box."""
+        """Draw wrapped, outlined subtitles without clipping small pop-outs."""
         if not self.current_text:
             return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        max_text_width = max(40, self.width() - 32)
+        max_lines = max(1, min(3, self.height() // 72))
+        font_size = max(
+            12,
+            min(22, round(min(self.width() / 34, self.height() / 14))),
+        )
+        lines = []
+        active_position = None
+        font = None
+        fm = None
 
-        font = QFont("Segoe UI", 18, QFont.Weight.Bold)
-        painter.setFont(font)
-        fm = painter.fontMetrics()
+        for size in range(font_size, 11, -1):
+            font = QFont("Segoe UI", size, QFont.Weight.Bold)
+            painter.setFont(font)
+            fm = painter.fontMetrics()
+            lines, active_position = self._wrap_caption(
+                self.current_text,
+                fm,
+                max_text_width,
+                self.active_word_index,
+            )
+            if len(lines) <= max_lines:
+                break
 
-        max_text_width = max(40, self.width() - 80)
-        text = self.current_text
-        if fm.horizontalAdvance(text) > max_text_width:
-            text = fm.elidedText(text, Qt.TextElideMode.ElideRight, max_text_width)
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            lines[-1] = fm.elidedText(
+                lines[-1], Qt.TextElideMode.ElideRight, max_text_width
+            )
+            if active_position is not None:
+                active_line, active_start, active_word = active_position
+                if (
+                    active_line >= max_lines
+                    or active_start + len(active_word) > len(lines[-1])
+                ):
+                    active_position = None
 
-        bottom_margin = 32
-        text_rect = self.rect().adjusted(20, 0, -20, -bottom_margin)
-
-        outline_alpha = int(220 * self._opacity)
         fill_alpha = int(255 * self._opacity)
+        line_spacing = fm.height() + 2
+        last_baseline = self.height() - 18 - fm.descent()
+        first_baseline = last_baseline - (len(lines) - 1) * line_spacing
+        for line_index, text in enumerate(lines):
+            text_width = fm.horizontalAdvance(text)
+            x = (self.width() - text_width) / 2
+            baseline = first_baseline + line_index * line_spacing
+            path = QPainterPath()
+            path.addText(x, baseline, font, text)
+            painter.setPen(
+                QPen(
+                    QColor(0, 0, 0, fill_alpha),
+                    3.5,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.drawPath(path)
+            painter.fillPath(path, QColor(255, 255, 255, fill_alpha))
+            if active_position and active_position[0] == line_index:
+                active_path = QPainterPath()
+                active_path.addText(
+                    x + fm.horizontalAdvance(text[:active_position[1]]),
+                    baseline,
+                    font,
+                    active_position[2],
+                )
+                highlight = self.palette().highlight().color()
+                highlight.setAlpha(fill_alpha)
+                painter.fillPath(active_path, highlight)
 
-        # Outline: draw the text offset in every direction in dark, then the
-        # real text in white on top - a classic subtitle look without a box.
-        painter.setPen(QColor(0, 0, 0, outline_alpha))
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)):
-            painter.drawText(text_rect.translated(dx, dy),
-                           Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, text)
+    def _wrap_caption(self, text, font_metrics, max_width, active_word_index):
+        lines = []
+        line = ""
+        word_index = 0
+        active_position = None
+        for chunk_match in re.finditer(r"\S+", text):
+            chunk = chunk_match.group()
+            candidate = f"{line} {chunk}".strip()
+            if line and font_metrics.horizontalAdvance(candidate) > max_width:
+                lines.append(line)
+                line = chunk
+            else:
+                line = candidate
 
-        painter.setPen(QColor(255, 255, 255, fill_alpha))
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignHCenter |
-                       Qt.AlignmentFlag.AlignBottom, text)
+            chunk_start = len(line) - len(chunk)
+            for word_match in self.WORD_PATTERN.finditer(chunk):
+                if word_index == active_word_index:
+                    active_position = (
+                        len(lines),
+                        chunk_start + word_match.start(),
+                        word_match.group(),
+                    )
+                word_index += 1
+        if line:
+            lines.append(line)
+        return lines or [""], active_position
+
+
+class VideoControlOverlay(QWidget):
+    def __init__(self, parent):
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet(
+            "QWidget { background: transparent; }"
+            "QToolButton { background: transparent; border: none; padding: 4px; }"
+            "QToolButton:hover, QToolButton:pressed { background: transparent; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        self.popout_button = QToolButton(self)
+        self.popout_button.setFixedSize(38, 38)
+        self.popout_button.setIconSize(QSize(30, 30))
+        self.popout_button.setToolTip("Pop video out")
+        self.popout_button.setAccessibleName("Pop video out")
+        layout.addWidget(self.popout_button)
+
+        self.edit_lyrics_button = QToolButton(self)
+        self.edit_lyrics_button.setFixedSize(38, 38)
+        self.edit_lyrics_button.setIconSize(QSize(30, 30))
+        self.edit_lyrics_button.setIcon(
+            outlined_icon("edit", "#ffffff", "#000000")
+        )
+        self.edit_lyrics_button.setToolTip("Edit video lyrics")
+        self.edit_lyrics_button.setAccessibleName("Edit video lyrics")
+        layout.addWidget(self.edit_lyrics_button)
+
+        self.fullscreen_button = QToolButton(self)
+        self.fullscreen_button.setFixedSize(38, 38)
+        self.fullscreen_button.setIconSize(QSize(30, 30))
+        self.fullscreen_button.setToolTip("Full screen")
+        self.fullscreen_button.setAccessibleName("Full screen")
+        layout.addWidget(self.fullscreen_button)
+        self.adjustSize()
+
+        self.popout_button.clicked.connect(parent.popout_requested.emit)
+        self.edit_lyrics_button.clicked.connect(parent.edit_lyrics_requested.emit)
+        self.fullscreen_button.clicked.connect(parent.fullscreen_requested.emit)
+        self.set_detached(False)
+        self.set_fullscreen(False)
+
+    def set_detached(self, detached):
+        self.popout_button.setIcon(
+            outlined_icon("return" if detached else "popout")
+        )
+        self.popout_button.setToolTip(
+            "Return to Nyimbo" if detached else "Pop video out"
+        )
+        self.popout_button.setAccessibleName(
+            "Return to Nyimbo" if detached else "Pop video out"
+        )
+
+    def set_fullscreen(self, fullscreen):
+        self.fullscreen_button.setVisible(not fullscreen)
+        self.fullscreen_button.setIcon(
+            outlined_icon("exit_fullscreen" if fullscreen else "fullscreen")
+        )
+        self.fullscreen_button.setToolTip(
+            "Exit full screen" if fullscreen else "Full screen"
+        )
+        self.fullscreen_button.setAccessibleName(
+            "Exit full screen" if fullscreen else "Full screen"
+        )
 
 
 class VideoWidget(QWidget):
     """Widget for displaying video with lyrics overlay."""
+
+    popout_requested = pyqtSignal()
+    fullscreen_requested = pyqtSignal()
+    edit_lyrics_requested = pyqtSignal()
+    video_size_changed = pyqtSignal(QSize)
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -87,56 +325,184 @@ class VideoWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         
-        # Video display label
-        self.video_label = QLabel()
-        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video_label.setStyleSheet("background-color: black;")
-        self.video_label.setMinimumSize(320, 180)
-        layout.addWidget(self.video_label)
+        self.video_surface = QVideoWidget()
+        self.video_surface.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        self.video_surface.setStyleSheet("background-color: black;")
+        self.video_surface.setMinimumSize(320, 180)
+        self.video_surface.setMouseTracking(True)
+        layout.addWidget(self.video_surface)
+        self.video_surface.installEventFilter(self)
+        self.video_size = QSize()
+        self.video_surface.videoSink().videoSizeChanged.connect(
+            self._on_video_size_changed
+        )
         
-        # Single-line caption overlay (standard subtitle style)
-        self.lyrics_overlay = VideoCaptionOverlay(self.video_label)
-        # NOTE: use .rect() (local 0,0,w,h), not .geometry() (position in the
-        # *parent's* coordinate space). lyrics_overlay is a child of
-        # video_label, so geometry() was placing it using the wrong
-        # coordinate frame - it happened to look okay only because margins
-        # were 0, but was never actually correct, and could end up
-        # mis-sized/mis-positioned so the subtitles never showed.
-        self.lyrics_overlay.setGeometry(self.video_label.rect())
-        self.lyrics_overlay.raise_()
-
-        self.original_pixmap = None
+        self.lyrics_overlay = VideoCaptionOverlay(self)
+        self.controls_overlay = VideoControlOverlay(self)
+        self.controls_overlay.setMouseTracking(True)
+        self.controls_overlay.installEventFilter(self)
+        for button in (
+            self.controls_overlay.popout_button,
+            self.controls_overlay.edit_lyrics_button,
+            self.controls_overlay.fullscreen_button,
+        ):
+            button.setMouseTracking(True)
+            button.installEventFilter(self)
+        self._overlay_sync_timer = QTimer(self)
+        self._overlay_sync_timer.setSingleShot(True)
+        self._overlay_sync_timer.setInterval(16)
+        self._overlay_sync_timer.timeout.connect(self._sync_video_overlays)
+        self._controls_hide_timer = QTimer(self)
+        self._controls_hide_timer.setSingleShot(True)
+        self._controls_hide_timer.setInterval(2200)
+        self._controls_hide_timer.timeout.connect(
+            self._hide_controls_if_pointer_outside
+        )
+        self._is_fullscreen = False
         
     def resizeEvent(self, event):
-        """Keep lyrics overlay sized to match video label."""
+        """Keep captions aligned with the native video surface."""
         super().resizeEvent(event)
-        self.lyrics_overlay.setGeometry(self.video_label.rect())
-        self.lyrics_overlay.raise_()
-    
-    def set_frame(self, pixmap):
-        """Display a video frame."""
-        if pixmap and not pixmap.isNull():
-            # Scale to fit while maintaining aspect ratio
-            scaled = pixmap.scaled(
-                self.video_label.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-            self.video_label.setPixmap(scaled)
-            self.original_pixmap = pixmap
+        self._schedule_overlay_sync()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._schedule_overlay_sync()
+
+    def eventFilter(self, watched, event):
+        if watched is self.video_surface:
+            if event.type() in (
+                QEvent.Type.Move,
+                QEvent.Type.Resize,
+                QEvent.Type.Show,
+            ):
+                self._schedule_overlay_sync()
+            elif event.type() in (QEvent.Type.Enter, QEvent.Type.MouseMove):
+                self._sync_controls_overlay()
+                if self._is_fullscreen and event.type() == QEvent.Type.MouseMove:
+                    self._reveal_fullscreen_controls()
+            elif event.type() == QEvent.Type.Leave:
+                if self._is_fullscreen:
+                    self._controls_hide_timer.start()
+                else:
+                    self.controls_overlay.hide()
+            elif event.type() == QEvent.Type.Hide:
+                if hasattr(self, "lyrics_overlay"):
+                    self.lyrics_overlay.hide()
+                    self.controls_overlay.hide()
+        elif watched is self.controls_overlay or watched.parent() is self.controls_overlay:
+            if event.type() in (QEvent.Type.Enter, QEvent.Type.MouseMove):
+                self._sync_controls_overlay()
+                if self._is_fullscreen and event.type() == QEvent.Type.MouseMove:
+                    self._reveal_fullscreen_controls()
+            elif event.type() == QEvent.Type.Leave:
+                if self._is_fullscreen:
+                    self._controls_hide_timer.start()
+                else:
+                    self.controls_overlay.hide()
+        return super().eventFilter(watched, event)
+
+    def set_fullscreen(self, fullscreen):
+        self._is_fullscreen = bool(fullscreen)
+        self.controls_overlay.set_fullscreen(self._is_fullscreen)
+        self._controls_hide_timer.stop()
+        self.controls_overlay.hide()
+
+    def _reveal_fullscreen_controls(self):
+        self._controls_hide_timer.start()
+        self._sync_controls_overlay()
+
+    def _on_video_size_changed(self):
+        size = self.video_surface.videoSink().videoSize()
+        if size == self.video_size:
+            return
+        self.video_size = QSize(size)
+        self.video_size_changed.emit(QSize(size))
+        self._schedule_overlay_sync()
+
+    def _schedule_overlay_sync(self):
+        if not self._overlay_sync_timer.isActive():
+            self._overlay_sync_timer.start()
+
+    def _sync_video_overlays(self):
+        self._sync_caption_overlay()
+        self._sync_controls_overlay()
+
+    def _sync_caption_overlay(self):
+        if not hasattr(self, "lyrics_overlay"):
+            return
+        if not self.lyrics_overlay.current_text or not self.video_surface.isVisible():
+            self.lyrics_overlay.hide()
+            return
+        content_rect = self._video_content_rect()
+        origin = self.video_surface.mapToGlobal(content_rect.topLeft())
+        geometry = QRect(origin, content_rect.size())
+        changed = self.lyrics_overlay.geometry() != geometry
+        if changed:
+            self.lyrics_overlay.setGeometry(geometry)
+        if not self.lyrics_overlay.isVisible():
+            self.lyrics_overlay.show()
             self.lyrics_overlay.raise_()
+        elif changed:
+            self.lyrics_overlay.raise_()
+
+    def _sync_controls_overlay(self):
+        if not hasattr(self, "controls_overlay"):
+            return
+        if not self.video_surface.isVisible():
+            self.controls_overlay.hide()
+            return
+        content_rect = self._video_content_rect()
+        origin = self.video_surface.mapToGlobal(content_rect.topLeft())
+        x = origin.x() + content_rect.width() - self.controls_overlay.width() - 12
+        y = origin.y() + content_rect.height() - self.controls_overlay.height() - 12
+        geometry = QRect(QPoint(x, y), self.controls_overlay.size())
+        changed = self.controls_overlay.geometry() != geometry
+        if changed:
+            self.controls_overlay.setGeometry(geometry)
+        if self._is_fullscreen and not self._controls_hide_timer.isActive():
+            self.controls_overlay.hide()
+        elif not self._cursor_over_video_surface():
+            self.controls_overlay.hide()
+        elif not self.controls_overlay.isVisible():
+            self.controls_overlay.show()
+            self.controls_overlay.raise_()
+        elif changed:
+            self.controls_overlay.raise_()
+
+    def _video_content_rect(self):
+        surface_rect = self.video_surface.rect()
+        if self.video_size.width() <= 0 or self.video_size.height() <= 0:
+            return surface_rect
+        scale = min(
+            surface_rect.width() / self.video_size.width(),
+            surface_rect.height() / self.video_size.height(),
+        )
+        width = round(self.video_size.width() * scale)
+        height = round(self.video_size.height() * scale)
+        return QRect(
+            (surface_rect.width() - width) // 2,
+            (surface_rect.height() - height) // 2,
+            width,
+            height,
+        )
+
+    def _cursor_over_video_surface(self):
+        origin = self.video_surface.mapToGlobal(QPoint(0, 0))
+        surface_geometry = QRect(origin, self.video_surface.size())
+        return surface_geometry.contains(QCursor.pos())
+
+    def _hide_controls_if_pointer_outside(self):
+        if self._is_fullscreen or not self._cursor_over_video_surface():
+            self.controls_overlay.hide()
     
-    def update_lyrics(self, current_text, next_text=""):
+    def update_lyrics(self, current_text, next_text="", active_word_index=-1):
         """Update the on-video caption (single current line - next_text is
         accepted for backward compatibility but no longer displayed, to
         match standard video subtitle/caption behavior rather than the
         previous/current/next lyric stack used elsewhere in the app)."""
-        self.lyrics_overlay.set_caption(current_text)
+        self.lyrics_overlay.set_caption(current_text, active_word_index)
     
     def clear(self):
         """Clear video display."""
-        self.video_label.clear()
-        self.video_label.setStyleSheet("background-color: black;")
-        self.original_pixmap = None
-        self.lyrics_overlay.current_text = ""
-        self.lyrics_overlay.update()
+        self.lyrics_overlay.set_caption("")
