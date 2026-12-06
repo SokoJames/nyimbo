@@ -1,10 +1,10 @@
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QProgressBar, QFileDialog, QMessageBox, QSpinBox, QApplication
+    QProgressBar, QFileDialog, QMessageBox, QSpinBox
 )
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, pyqtSlot
 from PyQt6.QtGui import QFont
-from core.utils import resource_path
+from core.video_recorder import VideoExportWorker
 
 
 class RecordDialog(QDialog):
@@ -12,9 +12,10 @@ class RecordDialog(QDialog):
         super().__init__(parent)
         self.parent = parent
         self.recorder = parent.video_recorder
+        self._export_worker = None
         self.setWindowTitle("Export Lyrics Video")
         self.setMinimumSize(420, 200)
-        self.setModal(True)
+        self.setModal(False)
         
         self._setup_ui()
         self._apply_theme()
@@ -87,18 +88,18 @@ class RecordDialog(QDialog):
             bg = "#1a1a1a"
             surface = "#252525"
             text = "#e0e0e0"
-            accent = "#4CAF50"
+            accent = "#f0f0f0"
             border = "#333333"
             input_bg = "#2d2d2d"
-            record_color = "#e74c3c"
+            record_color = "#4a4a4a"
         else:
             bg = "#f5f5f5"
             surface = "#ffffff"
             text = "#333333"
-            accent = "#0078d4"
+            accent = "#3f3f3f"
             border = "#d0d0d0"
             input_bg = "#ffffff"
-            record_color = "#e74c3c"
+            record_color = "#4a4a4a"
         
         self.setStyleSheet(f"""
             QDialog {{ background-color: {bg}; }}
@@ -118,30 +119,77 @@ class RecordDialog(QDialog):
         self.parent.header._toggle_recording()
     
     def _export_video(self):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        if (
+            self.parent._video_export_worker is not None
+            and self.parent._video_export_worker.isRunning()
+        ):
+            return
+
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export Video", "nyimbo_lyrics.mp4",
             "MP4 Video (*.mp4);;All Files (*)"
         )
         if file_path:
-            self.status_label.setText("Exporting...")
+            self.status_label.setText("Exporting in the background...")
             self.export_btn.setEnabled(False)
-            QApplication.processEvents()
-            
-            result = self.recorder.export_video(
-                file_path, 
-                self.parent.audio.file_path, 
-                self.fps_spin.value()
+            self.record_btn.setEnabled(False)
+            self.close_btn.setEnabled(False)
+            self.progress.setRange(0, 0)
+            self._export_worker = VideoExportWorker(
+                self.recorder,
+                file_path,
+                self.parent.audio.file_path,
+                self.fps_spin.value(),
+                parent=self.parent,
             )
-            
-            if result:
-                QMessageBox.information(self, "Success", f"Video saved!")
-                self.status_label.setText("Export complete!")
-            else:
-                QMessageBox.critical(self, "Error", "Export failed. Is FFmpeg installed?")
-                self.status_label.setText("Export failed")
-            
-            self.export_btn.setEnabled(True)
+            self.parent._video_export_worker = self._export_worker
+            self.parent.header.record_btn.setEnabled(False)
+            self._export_worker.export_completed.connect(
+                self._on_export_completed
+            )
+            self._export_worker.start()
+
+    @pyqtSlot(bool, str)
+    def _on_export_completed(self, succeeded, result):
+        worker = self._export_worker
+        self._export_worker = None
+        if worker is not None:
+            worker.wait()
+            worker.deleteLater()
+        if self.parent._video_export_worker is worker:
+            self.parent._video_export_worker = None
+
+        self.recorder.cleanup()
+        self.parent.header.record_btn.setEnabled(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100 if succeeded else 0)
+        self.export_btn.setEnabled(True)
+        self.record_btn.setEnabled(True)
+        self.close_btn.setEnabled(True)
+        self._export_worker = None
+
+        if succeeded:
+            self.status_label.setText("Export complete!")
+            QMessageBox.information(self, "Success", f"Video saved to:\n{result}")
+        else:
+            self.status_label.setText("Export failed")
+            QMessageBox.critical(self, "Error", f"Export failed:\n{result}")
+
+    def accept(self):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        super().accept()
+
+    def reject(self):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        super().reject()
     
     def closeEvent(self, event):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            event.ignore()
+            return
         self.recorder.cleanup()
         event.accept()

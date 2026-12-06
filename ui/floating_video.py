@@ -12,10 +12,12 @@ class FloatingVideoWindow(QDialog):
             owner,
             Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint,
         )
+        self.video_widget = video_widget
         self.setWindowTitle("Nyimbo")
         self.setMinimumSize(120, 68)
         self.resize(400, 225)
         self.return_to_main_after_fullscreen = False
+        self._normal_position = None
         self._video_size = QSize(video_widget.video_size)
         video_widget.video_size_changed.connect(self._fit_to_video_size)
         layout = QVBoxLayout(self)
@@ -30,7 +32,18 @@ class FloatingVideoWindow(QDialog):
         super().showEvent(event)
         self._force_show_unminimized()
 
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if not self.isFullScreen():
+            self._normal_position = QPoint(self.pos())
+        self.video_widget._schedule_overlay_sync()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.video_widget._schedule_overlay_sync()
+
     def _force_show_unminimized(self):
+        self.show()
         self.setWindowState(
             (self.windowState() & ~Qt.WindowState.WindowMinimized)
             | Qt.WindowState.WindowActive
@@ -63,9 +76,12 @@ class FloatingVideoWindow(QDialog):
             round(self._video_size.height() * scale),
         )
         self.resize(size)
-        frame = self.frameGeometry()
-        frame.moveBottomRight(available.bottomRight() - QPoint(24, 24))
-        self.move(frame.topLeft())
+        if self._normal_position is not None:
+            self.move(self._normal_position)
+        else:
+            frame = self.frameGeometry()
+            frame.moveBottomRight(available.bottomRight() - QPoint(24, 24))
+            self.move(frame.topLeft())
 
     def toggle_fullscreen(self):
         if self.isFullScreen():

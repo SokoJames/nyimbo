@@ -33,7 +33,7 @@ class ControlBar(QWidget):
                 background: transparent; border: none; font-size: 16px;
             }
             QPushButton:hover {
-                background: rgba(255,0,0,0.2); border-radius: 14px;
+                background: rgba(128,128,128,0.2); border-radius: 14px;
             }
         """)
         

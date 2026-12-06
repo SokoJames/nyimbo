@@ -31,8 +31,8 @@ class AuthorsPage(QWidget):
             from config.themes import get_theme
             theme_name = "Dark" if self.parent.parent.dark_mode else "Light"
             theme = get_theme(theme_name)
-            return theme.get("accent", "#4CAF50")
-        return "#4CAF50"
+            return theme.get("accent", "#f0f0f0")
+        return "#f0f0f0"
     
     def _create_link_label(self, text, url):
         """Create a clickable link label with theme color"""

@@ -5,10 +5,13 @@ from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
     QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider,
-    QToolButton
+    QToolButton, QComboBox, QDateEdit, QCheckBox
 )
-from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QFont, QPixmap, QMouseEvent
+from PyQt6.QtCore import Qt, QSize, QPointF, QDate
+from PyQt6.QtGui import (
+    QColor, QFont, QPainter, QPen, QPixmap, QMouseEvent,
+)
+from mutagen.id3 import TCON
 from core.utils import resource_path
 from ui.lyric_animator import LyricAnimator
 from ui.video_widget import outlined_icon
@@ -65,6 +68,128 @@ class ClickableSlider(QSlider):
         super().mousePressEvent(event)
 
 
+class WheelSafeComboBox(QComboBox):
+    def wheelEvent(self, event):
+        if not self.view().isVisible():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+METADATA_GENRES = list(dict.fromkeys([
+    *TCON.GENRES,
+    "Afrobeat", "Afrobeats", "Afro-pop", "Amapiano", "Alternative",
+    "Alternative Rock", "Ambient", "Bongo Flava", "Classical",
+    "Dancehall", "Drum & Bass", "EDM", "Electronic", "Folk", "Gospel",
+    "Grime", "Hip-Hop/Rap", "House", "Indie", "Kalindula", "K-pop",
+    "Latin", "Lo-fi", "Punk", "R&B/Soul", "Soul", "Soundtrack",
+    "Traditional", "Zamrock", "Zambian Afrobeat", "Zambian Dancehall",
+    "Zambian Gospel", "Zambian Hip-Hop", "Zambian Pop", "Zambian R&B",
+    "Zambian Traditional", "Zed Beats",
+]))
+
+
+class SpectrumProgressSlider(ClickableSlider):
+    """Seek bar with live frequency bars and a beat-reactive playhead."""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self._spectrum = [0.0] * 48
+        self._beat_level = 0.0
+        self._accent = QColor("#404040")
+        self._muted = QColor("#555555")
+        self.setFixedHeight(32)
+
+    def set_spectrum(self, levels):
+        values = [
+            max(0.0, min(1.0, float(level)))
+            for level in (() if levels is None else levels)
+        ]
+        if not values:
+            values = [0.0] * len(self._spectrum)
+        if len(values) != len(self._spectrum):
+            self._spectrum = [0.0] * len(values)
+        self._spectrum = [
+            current + (target - current) * (0.7 if target > current else 0.24)
+            for current, target in zip(self._spectrum, values)
+        ]
+        self.update()
+
+    def set_beat_level(self, level):
+        level = max(0.0, min(1.0, float(level)))
+        if abs(level - self._beat_level) < 0.025:
+            return
+        self._beat_level = level
+        self.update()
+
+    def set_colors(self, accent, muted):
+        self._accent = QColor(accent)
+        self._muted = QColor(muted)
+        self.update()
+
+    def clear_spectrum(self):
+        self._spectrum = [0.0] * len(self._spectrum)
+        self._beat_level = 0.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.contentsRect().adjusted(6, 2, -6, -2)
+        center_y = rect.center().y()
+        progress = (
+            (self.value() - self.minimum())
+            / max(1, self.maximum() - self.minimum())
+        )
+        elapsed_x = rect.left() + round(rect.width() * progress)
+
+        track = QColor(self._muted)
+        track.setAlpha(45)
+        painter.setPen(
+            QPen(
+                track,
+                3,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(rect.left(), center_y, rect.right(), center_y)
+
+        slot_width = rect.width() / max(1, len(self._spectrum))
+        for index, level in enumerate(self._spectrum):
+            x = rect.left() + (index + 0.5) * slot_width
+            color = QColor(self._accent if x <= elapsed_x else self._muted)
+            color.setAlpha(245 if x <= elapsed_x else 155)
+            height = 2 + level * (rect.height() - 4)
+            painter.setPen(
+                QPen(
+                    color,
+                    max(1.0, slot_width * 0.52),
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.SquareCap,
+                )
+            )
+            painter.drawLine(
+                QPointF(x, center_y - height / 2),
+                QPointF(x, center_y + height / 2),
+            )
+
+        painter.setPen(QPen(self._accent, 1.5))
+        painter.drawLine(
+            QPointF(elapsed_x, rect.top() + 2),
+            QPointF(elapsed_x, rect.bottom() - 2),
+        )
+
+        pulse_radius = 3 + self._beat_level * 7
+        pulse = QColor(self._accent)
+        pulse.setAlpha(round(25 + self._beat_level * 85))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(pulse)
+        painter.drawEllipse(QPointF(elapsed_x, center_y), pulse_radius, pulse_radius)
+        painter.setBrush(self._accent)
+        painter.drawEllipse(QPointF(elapsed_x, center_y), 2.5, 2.5)
+
+
 class DashboardPanel:
     def __init__(self, parent):
         self.parent = parent
@@ -79,7 +204,11 @@ class DashboardPanel:
         self.timing_edit_button.setIcon(
             outlined_icon("edit", "#ffffff", "#000000")
         )
-    
+        self.progress_slider.set_colors(
+            theme["accent"],
+            theme["text_secondary"],
+        )
+
     def _setup(self):
         layout = QVBoxLayout(self.frame)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -139,13 +268,16 @@ class DashboardPanel:
         self.progress_frame.setObjectName("progressFrame")
         self.progress_frame.setMaximumHeight(50)
         prog_layout = QHBoxLayout(self.progress_frame)
-        prog_layout.setContentsMargins(20, 5, 20, 5)
+        prog_layout.setContentsMargins(20, 3, 20, 3)
         
         self.current_time = QLabel("00:00")
         self.current_time.setFont(QFont("Segoe UI", 9))
         self.current_time.setFixedWidth(42)
         
-        self.progress_slider = ClickableSlider(Qt.Orientation.Horizontal)
+        self.progress_slider = SpectrumProgressSlider(
+            Qt.Orientation.Horizontal
+        )
+        self.progress_slider.setObjectName("progressSlider")
         self.progress_slider.setRange(0, 1000)
         self.progress_slider.sliderPressed.connect(self.parent.on_slider_pressed)
         self.progress_slider.sliderMoved.connect(self.parent.on_slider_moved)
@@ -414,57 +546,100 @@ class DashboardPanel:
         form = QGridLayout(content)
         form.setSpacing(8)
         form.setContentsMargins(25, 15, 25, 15)
+        form.setColumnStretch(1, 1)
         
-        r = 0
-        
+        r = self._add_metadata_section_header(form, 0, "Track details")
         form.addWidget(QLabel("Title:"), r, 0)
         self.meta_title = QLineEdit()
         self.meta_title.setPlaceholderText("Song title")
         form.addWidget(self.meta_title, r, 1)
         r += 1
-        
-        form.addWidget(QLabel("Primary Artists:"), r, 0)
-        self.meta_artist = QLineEdit()
-        self.meta_artist.setPlaceholderText("Artist A & Artist B")
-        form.addWidget(self.meta_artist, r, 1)
-        r += 1
-        
-        form.addWidget(QLabel("Featured:"), r, 0)
-        self.meta_featured = QLineEdit()
-        self.meta_featured.setPlaceholderText("Artist C, Artist D")
-        form.addWidget(self.meta_featured, r, 1)
-        r += 1
-        
-        form.addWidget(QLabel("Producers:"), r, 0)
-        self.meta_producer = QLineEdit()
-        self.meta_producer.setPlaceholderText("Producer 1, Producer 2")
-        form.addWidget(self.meta_producer, r, 1)
-        r += 1
-        
+
         form.addWidget(QLabel("Album:"), r, 0)
         self.meta_album = QLineEdit()
         self.meta_album.setPlaceholderText("Album name")
         form.addWidget(self.meta_album, r, 1)
         r += 1
-        
+
         form.addWidget(QLabel("Year:"), r, 0)
-        self.meta_year = QLineEdit()
-        self.meta_year.setPlaceholderText("2024")
-        form.addWidget(self.meta_year, r, 1)
+        year_layout = QHBoxLayout()
+        self.meta_year = QDateEdit()
+        self.meta_year.setObjectName("metaYearEdit")
+        self.meta_year.setCalendarPopup(True)
+        self.meta_year.calendarWidget().setObjectName("metaYearCalendar")
+        self.meta_year.setDisplayFormat("yyyy")
+        self.meta_year.setDateRange(
+            QDate(1900, 1, 1),
+            QDate.currentDate().addYears(5),
+        )
+        self.meta_year.setDate(QDate.currentDate())
+        self.meta_year.setEnabled(False)
+        self.meta_year_unknown = QCheckBox("Unknown")
+        self.meta_year_unknown.setObjectName("metaYearUnknown")
+        self.meta_year_unknown.setChecked(True)
+        self.meta_year_unknown.toggled.connect(
+            lambda unknown: self.meta_year.setEnabled(not unknown)
+        )
+        year_layout.addWidget(self.meta_year)
+        year_layout.addWidget(self.meta_year_unknown)
+        year_layout.addStretch()
+        form.addLayout(year_layout, r, 1)
         r += 1
-        
+
         form.addWidget(QLabel("Genre:"), r, 0)
-        self.meta_genre = QLineEdit()
-        self.meta_genre.setPlaceholderText("Genre")
+        self.meta_genre = WheelSafeComboBox()
+        self.meta_genre.setObjectName("metaGenreCombo")
+        self.meta_genre.setEditable(True)
+        self.meta_genre.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.meta_genre.addItems(METADATA_GENRES)
         form.addWidget(self.meta_genre, r, 1)
         r += 1
-        
+
         form.addWidget(QLabel("Track #:"), r, 0)
         self.meta_track = QLineEdit()
         self.meta_track.setPlaceholderText("1")
         form.addWidget(self.meta_track, r, 1)
         r += 1
-        
+
+        r = self._add_metadata_section_header(form, r, "Artist credits")
+        form.addWidget(QLabel("Primary Artist:"), r, 0)
+        self.meta_artist = QLineEdit()
+        self.meta_artist.setObjectName("metadataPrimaryArtist")
+        self.meta_artist.setPlaceholderText("Primary artist")
+        form.addWidget(self.meta_artist, r, 1)
+        r += 1
+
+        for credit_type, label in (
+            ("secondary", "Secondary Artists:"),
+            ("featured", "Featured Artists:"),
+            ("producer", "Producers:"),
+        ):
+            form.addWidget(QLabel(label), r, 0, Qt.AlignmentFlag.AlignTop)
+            credit_layout = QVBoxLayout()
+            credit_layout.setContentsMargins(0, 0, 0, 0)
+            credit_widget = QWidget()
+            credit_widget.setLayout(credit_layout)
+            setattr(self, f"meta_{credit_type}_artist_layout", credit_layout)
+            setattr(self, f"meta_{credit_type}_artist_rows", [])
+            form.addWidget(credit_widget, r, 1)
+
+            add_button = QToolButton()
+            add_button.setObjectName("metadataAddButton")
+            add_button.setText("+")
+            add_button.setToolTip({
+                "secondary": "Add another secondary artist",
+                "featured": "Add another featured artist",
+                "producer": "Add another producer",
+            }[credit_type])
+            add_button.clicked.connect(
+                lambda checked=False, current=credit_type:
+                    self._add_metadata_credit_row(current)
+            )
+            form.addWidget(add_button, r, 2, Qt.AlignmentFlag.AlignTop)
+            self._add_metadata_credit_row(credit_type)
+            r += 1
+
+        r = self._add_metadata_section_header(form, r, "Notes and artwork")
         form.addWidget(QLabel("Comment:"), r, 0)
         self.meta_comment = QTextEdit()
         self.meta_comment.setObjectName("metaComment")
@@ -509,6 +684,78 @@ class DashboardPanel:
         
         scroll.setWidget(content)
         layout.addWidget(scroll)
+
+    def _add_metadata_section_header(self, form, row, title):
+        heading = QLabel(title)
+        heading.setObjectName("metadataSectionTitle")
+        form.addWidget(heading, row, 0, 1, 3)
+        return row + 1
+
+    def _add_metadata_credit_row(self, artist_type, value=""):
+        rows = getattr(self, f"meta_{artist_type}_artist_rows")
+        row_layout = getattr(self, f"meta_{artist_type}_artist_layout")
+        row_widget = QWidget()
+        row_widget.setObjectName("metadataCreditRow")
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        line_edit = QLineEdit()
+        line_edit.setObjectName("metadataCreditInput")
+        line_edit.setPlaceholderText({
+            "secondary": "Secondary artist",
+            "featured": "Featured artist",
+            "producer": "Producer",
+        }[artist_type])
+        line_edit.setText(value)
+        remove_button = QToolButton()
+        remove_button.setObjectName("metadataRemoveButton")
+        remove_button.setText("-")
+        remove_button.setToolTip(f"Remove {artist_type}")
+        remove_button.clicked.connect(
+            lambda checked=False, current=line_edit:
+                self._remove_metadata_credit_row(artist_type, current)
+        )
+        row.addWidget(line_edit)
+        row.addWidget(remove_button)
+        row_layout.addWidget(row_widget)
+        rows.append((line_edit, row_widget))
+
+    def _remove_metadata_credit_row(self, artist_type, line_edit):
+        rows = getattr(self, f"meta_{artist_type}_artist_rows")
+        row_layout = getattr(self, f"meta_{artist_type}_artist_layout")
+        for index, (current, row_widget) in enumerate(rows):
+            if current is not line_edit:
+                continue
+            if len(rows) == 1:
+                current.clear()
+                return
+            rows.pop(index)
+            row_layout.removeWidget(row_widget)
+            row_widget.deleteLater()
+            return
+
+    def set_metadata_credits(self, artist_type, values):
+        rows = getattr(self, f"meta_{artist_type}_artist_rows")
+        row_layout = getattr(self, f"meta_{artist_type}_artist_layout")
+        for _, row_widget in rows:
+            row_layout.removeWidget(row_widget)
+            row_widget.deleteLater()
+        rows.clear()
+        for value in values or [""]:
+            self._add_metadata_credit_row(artist_type, str(value))
+
+    def get_metadata_credits(self, artist_type):
+        rows = getattr(self, f"meta_{artist_type}_artist_rows")
+        return [
+            line_edit.text().strip()
+            for line_edit, _ in rows
+            if line_edit.text().strip()
+        ]
+
+    def set_metadata_artists(self, artist_type, values):
+            self.set_metadata_credits(artist_type, values)
+
+    def get_metadata_artists(self, artist_type):
+            return self.get_metadata_credits(artist_type)
     
     def get_frame(self):
         return self.frame

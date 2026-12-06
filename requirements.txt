@@ -1,4 +1,4 @@
-PyQt6>=6.4
+PyQt6>=6.8
 mutagen>=1.46
 sounddevice>=0.4.6
 miniaudio>=1.59

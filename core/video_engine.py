@@ -1,7 +1,16 @@
 import os
+import threading
 
+import numpy as np
 from PyQt6.QtCore import QObject, QUrl, pyqtSignal
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimedia import QAudioFormat, QAudioOutput, QMediaPlayer
+
+from core.audio_visualizer import analyze_audio_chunk, SPECTRUM_BAR_COUNT
+
+try:
+    from PyQt6.QtMultimedia import QAudioBufferOutput
+except ImportError:
+    QAudioBufferOutput = None
 
 
 class VideoEngine(QObject):
@@ -11,6 +20,7 @@ class VideoEngine(QObject):
     position_changed = pyqtSignal(float)
     duration_changed = pyqtSignal(float)
     error_occurred = pyqtSignal(str)
+    spectrum_changed = pyqtSignal(object, float)
 
     def __init__(self):
         super().__init__()
@@ -18,11 +28,24 @@ class VideoEngine(QObject):
         self.duration = 0.0
         self.is_playing = False
         self._pending_playback_restore = None
+        self._audio_envelope = 0.0
+        self._audio_envelope_lock = threading.Lock()
 
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.8)
         self.player.setAudioOutput(self.audio_output)
+        self.audio_buffer_output = (
+            QAudioBufferOutput(self)
+            if QAudioBufferOutput is not None
+            and hasattr(self.player, "setAudioBufferOutput")
+            else None
+        )
+        if self.audio_buffer_output is not None:
+            self.player.setAudioBufferOutput(self.audio_buffer_output)
+            self.audio_buffer_output.audioBufferReceived.connect(
+                self._on_audio_buffer_received
+            )
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
@@ -48,6 +71,7 @@ class VideoEngine(QObject):
         self.video_path = None
         self.duration = 0.0
         self.is_playing = False
+        self._reset_audio_envelope()
 
     def set_video_output(self, widget):
         self.player.setVideoOutput(widget)
@@ -61,6 +85,7 @@ class VideoEngine(QObject):
 
     def pause(self):
         self.player.pause()
+        self._reset_audio_envelope()
 
     def resume(self):
         self.player.play()
@@ -70,6 +95,57 @@ class VideoEngine(QObject):
 
     def seek(self, position_seconds):
         self.player.setPosition(max(0, round(position_seconds * 1000)))
+        self._reset_audio_envelope()
+
+    def _reset_audio_envelope(self):
+        with self._audio_envelope_lock:
+            self._audio_envelope = 0.0
+        self.spectrum_changed.emit(
+            np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32),
+            0.0,
+        )
+
+    def _on_audio_buffer_received(self, buffer):
+        if not self.is_playing:
+            return
+        audio_format = buffer.format()
+        sample_format = audio_format.sampleFormat()
+        sample_types = {
+            QAudioFormat.SampleFormat.UInt8: (np.uint8, 128.0),
+            QAudioFormat.SampleFormat.Int16: (np.int16, 32768.0),
+            QAudioFormat.SampleFormat.Int32: (np.int32, 2147483648.0),
+            QAudioFormat.SampleFormat.Float: (np.float32, 1.0),
+        }
+        sample_type = sample_types.get(sample_format)
+        if sample_type is None or buffer.byteCount() <= 0:
+            return
+
+        data_type, scale = sample_type
+        raw_data = buffer.constData().asstring(buffer.byteCount())
+        samples = np.frombuffer(raw_data, dtype=data_type).astype(np.float32)
+        if data_type is np.uint8:
+            samples = (samples - scale) / scale
+        elif scale != 1.0:
+            samples /= scale
+
+        channels = max(1, audio_format.channelCount())
+        samples = samples[:len(samples) - len(samples) % channels]
+        if not len(samples):
+            return
+        mono = samples.reshape(-1, channels).mean(axis=1)
+        if len(mono) < 32 or audio_format.sampleRate() <= 0:
+            return
+
+        with self._audio_envelope_lock:
+            previous = self._audio_envelope
+        levels, beat_level, envelope = analyze_audio_chunk(
+            mono,
+            audio_format.sampleRate(),
+            previous,
+        )
+        with self._audio_envelope_lock:
+            self._audio_envelope = envelope
+        self.spectrum_changed.emit(levels, beat_level)
 
     def restore_playback(self, position_seconds, was_playing):
         self._pending_playback_restore = (

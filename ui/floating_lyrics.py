@@ -6,6 +6,36 @@ from PyQt6.QtGui import (
 
 
 class OutlinedLabel(QLabel):
+    @staticmethod
+    def wrapped_lines(text, metrics, max_width):
+        max_width = max(1, max_width)
+        lines = []
+        for paragraph in text.splitlines() or [""]:
+            line = ""
+            for word in paragraph.split():
+                parts = []
+                part = ""
+                for char in word:
+                    candidate = part + char
+                    if part and metrics.horizontalAdvance(candidate) > max_width:
+                        parts.append(part)
+                        part = char
+                    else:
+                        part = candidate
+                if part:
+                    parts.append(part)
+
+                for index, chunk in enumerate(parts):
+                    separator = " " if line and index == 0 else ""
+                    candidate = line + separator + chunk
+                    if line and metrics.horizontalAdvance(candidate) > max_width:
+                        lines.append(line)
+                        line = chunk
+                    else:
+                        line = candidate
+            lines.append(line)
+        return lines or [""]
+
     def paintEvent(self, event):
         text = self.text()
         if not text:
@@ -16,24 +46,14 @@ class OutlinedLabel(QLabel):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         rect = self.contentsRect()
         metrics = QFontMetrics(self.font())
-        lines = []
-        for paragraph in text.splitlines() or [""]:
-            words = paragraph.split()
-            if not words:
-                lines.append("")
-                continue
-            line = words[0]
-            for word in words[1:]:
-                candidate = f"{line} {word}"
-                if metrics.horizontalAdvance(candidate) <= rect.width():
-                    line = candidate
-                else:
-                    lines.append(line)
-                    line = word
-            lines.append(line)
+        lines = self.wrapped_lines(text, metrics, rect.width())
 
         line_height = metrics.lineSpacing()
-        baseline = rect.top() + (rect.height() - len(lines) * line_height) / 2 + metrics.ascent()
+        baseline = (
+            rect.top()
+            + (rect.height() - len(lines) * line_height) / 2
+            + metrics.ascent()
+        )
         outline = QPen(
             QColor(0, 0, 0),
             1.5,
@@ -61,7 +81,7 @@ class FloatingLyrics(QWidget):
 
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")
-        self.setMinimumSize(300, 60)
+        self.setMinimumSize(100, 40)
         self.resize(600, 100)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
@@ -78,10 +98,10 @@ class FloatingLyrics(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.lyrics_label = OutlinedLabel("")
-        self.lyrics_label.setFont(QFont("Segoe UI", 24, QFont.Weight.Bold))
+        self.lyrics_label.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
         self.lyrics_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lyrics_label.setWordWrap(True)
-        self.lyrics_label.setMinimumHeight(50)
+        self.lyrics_label.setMinimumHeight(0)
         self.lyrics_label.setStyleSheet("background: transparent;")
 
         layout.addWidget(self.lyrics_label)
@@ -128,44 +148,52 @@ class FloatingLyrics(QWidget):
     # ---------- keep the widget inside the screen border ----------
 
     def _resize_within_bounds(self):
-        """Resize to fit the text, but never exceed the current screen's
-        available geometry. Crucially, the widget's CENTER point is kept
-        fixed across resizes, so when lyric text changes length the box
-        grows/shrinks in place instead of visibly drifting left/right or
-        up/down. The only time the position itself changes is if the
-        resize would otherwise push an edge off-screen."""
         screen = QGuiApplication.screenAt(self.geometry().center())
         if screen is None:
             screen = QApplication.primaryScreen()
-        available: QRect = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        available: QRect = (
+            screen.availableGeometry()
+            if screen
+            else QRect(0, 0, 1920, 1080)
+        )
+        anchor_center = (
+            self._locked_center
+            if self._locked_center is not None
+            else self.geometry().center()
+        )
 
-        # Anchor: wherever the user last dragged it to (or its current
-        # position, the first time this runs).
-        anchor_center = self._locked_center if self._locked_center is not None else self.geometry().center()
+        max_window_width = max(1, min(640, available.width()))
+        max_window_height = max(1, available.height())
+        max_label_width = max(1, max_window_width - 40)
+        max_label_height = max(1, max_window_height - 10)
+        text = self.lyrics_label.text()
 
-        # Cap the label's width so wordWrap actually wraps instead of the
-        # window growing past the screen edge.
-        max_width = min(1000, available.width() - 40)
-        self.lyrics_label.setMaximumWidth(max_width)
+        for point_size in range(20, 0, -1):
+            font = QFont("Segoe UI", point_size, QFont.Weight.Bold)
+            metrics = QFontMetrics(font)
+            lines = OutlinedLabel.wrapped_lines(text, metrics, max_label_width)
+            text_height = max(1, len(lines) * metrics.lineSpacing())
+            if text_height <= max_label_height:
+                break
 
-        self.adjustSize()
+        text_width = max(
+            (metrics.horizontalAdvance(line) for line in lines),
+            default=1,
+        )
+        window_width = max(
+            min(300, max_window_width),
+            min(max_window_width, text_width + 40),
+        )
+        label_width = max(1, window_width - 40)
+        self.lyrics_label.setFont(font)
+        self.lyrics_label.setMaximumWidth(max_label_width)
+        self.lyrics_label.setFixedSize(label_width, text_height)
+        self.resize(window_width, text_height + 10)
 
-        # Clamp size itself to the available screen area.
-        new_width = min(self.width(), available.width())
-        new_height = min(self.height(), available.height())
-        if (new_width, new_height) != (self.width(), self.height()):
-            self.resize(new_width, new_height)
-
-        # Re-center on the anchor point instead of leaving the old
-        # top-left corner in place (that's what caused the drift).
         new_rect = self.geometry()
         new_rect.moveCenter(anchor_center)
         self.setGeometry(new_rect)
-
         self._clamp_position_to_screen(available)
-
-        # Lock in the (possibly clamped) center as the new anchor so the
-        # next resize keeps this exact spot.
         self._locked_center = self.geometry().center()
 
     def _clamp_position_to_screen(self, available: QRect = None):
@@ -183,10 +211,10 @@ class FloatingLyrics(QWidget):
             x = available.left()
         if y < available.top():
             y = available.top()
-        if x + geo.width() > available.right():
-            x = available.right() - geo.width()
-        if y + geo.height() > available.bottom():
-            y = available.bottom() - geo.height()
+        if x + geo.width() - 1 > available.right():
+            x = available.right() - geo.width() + 1
+        if y + geo.height() - 1 > available.bottom():
+            y = available.bottom() - geo.height() + 1
 
         self.move(x, y)
 

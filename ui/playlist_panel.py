@@ -4,7 +4,8 @@ import cv2
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QMenu, QFileDialog, QMessageBox,
-    QStyledItemDelegate, QTabWidget, QWidget, QStyle, QStyleOptionViewItem
+    QStyledItemDelegate, QTabWidget, QWidget, QStyle, QStyleOptionViewItem,
+    QLineEdit,
 )
 from PyQt6.QtCore import (
     Qt, QSize, QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot,
@@ -306,6 +307,13 @@ class PlaylistPanel:
         header_layout.addWidget(add_btn)
 
         layout.addWidget(header)
+
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("playlistSearch")
+        self.search_input.setPlaceholderText("Search songs...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._filter_lists)
+        layout.addWidget(self.search_input)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("playlistTabs")
@@ -951,18 +959,50 @@ class PlaylistPanel:
         self.pinned_header.setVisible(self.tabs.currentIndex() == 0)
 
     def _apply_active_album_filter(self):
-        if self._active_album_id is None:
-            for row in range(self.list_widget.count()):
-                self.list_widget.setRowHidden(row, False)
-            return
-
+        query = self.search_input.text().strip().casefold()
         for row in range(self.list_widget.count()):
             item = self.list_widget.item(row)
-            visible_song = (
-                item.data(self.TYPE_ROLE) == 'song'
-                and item.data(self.ALBUM_REF_ROLE) == self._active_album_id
-            )
-            self.list_widget.setRowHidden(row, not visible_song)
+            item_type = item.data(self.TYPE_ROLE)
+            album = item.data(self.ALBUM_ROLE)
+            if item_type == 'song':
+                visible = (
+                    self._active_album_id is None
+                    or item.data(self.ALBUM_REF_ROLE) == self._active_album_id
+                )
+                title = item.data(self.TITLE_ROLE) or item.text()
+            else:
+                visible = self._active_album_id is None
+                title = album.get('name', '') if album else item.text()
+                if query and album:
+                    visible = visible and self._album_matches_query(album, query)
+            if query and item_type == 'song' and query not in str(title).casefold():
+                visible = False
+            self.list_widget.setRowHidden(row, not visible)
+
+    def _filter_lists(self, text):
+        query = (text or "").strip().casefold()
+        if query and self._active_album_id is not None:
+            active_item = self._find_album_header(self._active_album_id)
+            album = active_item.data(self.ALBUM_ROLE) if active_item else None
+            if album and not self._album_matches_query(album, query):
+                self._collapse_album(active_item)
+        self._apply_active_album_filter()
+        for list_widget in (self.videos_list, self.singles_list):
+            for row in range(list_widget.count()):
+                item = list_widget.item(row)
+                title = item.data(self.TITLE_ROLE) or item.text()
+                list_widget.setRowHidden(
+                    row, bool(query and query not in str(title).casefold())
+                )
+
+    @staticmethod
+    def _album_matches_query(album, query):
+        if query in str(album.get('name', '')).casefold():
+            return True
+        return any(
+            query in os.path.splitext(os.path.basename(song_path))[0].casefold()
+            for song_path in album.get('songs', ())
+        )
 
     def _collapse_pinned_album(self, _item):
         album_item = self._find_album_header(self._active_album_id)

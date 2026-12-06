@@ -474,7 +474,8 @@ class MainWindow(QMainWindow):
             surface2 = "#2d2d2d"
             text = "#e0e0e0"
             text_secondary = "#999999"
-            accent = "#4CAF50"
+            accent = "#f0f0f0"
+            accent_text = "#222222"
             border = "#333333"
             hover = "#353535"
             header_bg = "#1e1e1e"
@@ -487,7 +488,8 @@ class MainWindow(QMainWindow):
             surface2 = "#e8e8e8"
             text = "#333333"
             text_secondary = "#777777"
-            accent = "#0078d4"
+            accent = "#3f3f3f"
+            accent_text = "#ffffff"
             border = "#d0d0d0"
             hover = "#e0e0e0"
             header_bg = "#f5f5f5"
@@ -506,7 +508,7 @@ class MainWindow(QMainWindow):
             #playlistHeader {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
             #playlistWidget {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; }}
             #playlistWidget::item {{ padding: 10px 12px; border-bottom: 1px solid {border}; }}
-            #playlistWidget::item:selected {{ background-color: {accent}; color: white; }}
+            #playlistWidget::item:selected {{ background-color: {accent}; color: {accent_text}; }}
             #playlistWidget::item:hover {{ background-color: {hover}; }}
             #rightPanel {{ background-color: {bg}; }}
             #songInfo {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
@@ -521,8 +523,8 @@ class MainWindow(QMainWindow):
             QLineEdit, QTextEdit, #metaComment {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; font-size: 12px; }}
             QLineEdit:focus, QTextEdit:focus {{ border-color: {accent}; }}
             QPushButton {{ background-color: {hover}; color: {text}; border: none; border-radius: 4px; padding: 8px 16px; }}
-            QPushButton:hover {{ background-color: {accent}; color: white; }}
-            #saveMetaBtn {{ background-color: {accent}; color: white; font-weight: bold; }}
+            QPushButton:hover {{ background-color: {accent}; color: {accent_text}; }}
+            #saveMetaBtn {{ background-color: {accent}; color: {accent_text}; font-weight: bold; }}
             #metaCover {{ background-color: {input_bg}; border: 2px dashed {border}; border-radius: 8px; color: {text_secondary}; font-size: 12px; }}
             QSlider::groove:horizontal {{ height: 3px; background: {border}; border-radius: 1px; }}
             QSlider::handle:horizontal {{ background: {accent}; width: 10px; margin: -4px 0; border-radius: 5px; }}
@@ -532,7 +534,7 @@ class MainWindow(QMainWindow):
             QMenuBar::item:selected {{ background-color: {hover}; border-radius: 3px; }}
             QMenu {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 6px; padding: 4px; }}
             QMenu::item {{ padding: 6px 30px 6px 12px; border-radius: 3px; }}
-            QMenu::item:selected {{ background-color: {accent}; color: white; }}
+            QMenu::item:selected {{ background-color: {accent}; color: {accent_text}; }}
             QMenu::separator {{ height: 1px; background: {border}; margin: 3px 8px; }}
             QScrollBar:vertical {{ background: {scroll_bg}; width: 8px; }}
             QScrollBar::handle:vertical {{ background: {border}; border-radius: 4px; min-height: 30px; }}

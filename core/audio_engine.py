@@ -13,6 +13,7 @@ import sounddevice as sd
 import miniaudio
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
+from core.audio_visualizer import analyze_audio_chunk, SPECTRUM_BAR_COUNT
 from core.equalizer import Equalizer
 
 
@@ -30,13 +31,14 @@ class AudioDecodeWorker(QRunnable):
     def run(self):
         try:
             decoded = AudioEngine.decode_file(self.file_path)
-            self.signals.completed.emit(
-                self.request_id, self.file_path, decoded, ""
-            )
         except Exception as exc:
             self.signals.completed.emit(
                 self.request_id, self.file_path, None, str(exc)
             )
+            return
+        self.signals.completed.emit(
+            self.request_id, self.file_path, decoded, ""
+        )
 
 
 class AudioEngine:
@@ -55,6 +57,7 @@ class AudioEngine:
         self._busy = False        # True while the callback is actively producing audio (see is_busy())
         self._lock = threading.Lock()
         self._stream = None
+        self._visualizer_envelope = 0.0
         # Measured from inside the audio callback itself (see _callback) -
         # the real gap, in seconds, between a sample being queued and it
         # actually reaching the speaker. This is far more reliable than the
@@ -108,6 +111,7 @@ class AudioEngine:
             self._channels = channels
             self._frame_pos = 0
             self._busy = False
+            self._visualizer_envelope = 0.0
             # Seed with the stream's declared latency so get_position() has
             # a reasonable value before the first callback has run and
             # measured the real one.
@@ -204,6 +208,8 @@ class AudioEngine:
     def pause(self):
         if self.is_playing:
             self.is_playing = False
+            with self._lock:
+                self._visualizer_envelope = 0.0
 
     def resume(self):
         if not self.is_playing and self.file_path and self.started:
@@ -215,6 +221,7 @@ class AudioEngine:
         with self._lock:
             self._frame_pos = 0
             self._busy = False
+            self._visualizer_envelope = 0.0
         self.is_playing = False
         self.equalizer.reset_state()
 
@@ -225,9 +232,35 @@ class AudioEngine:
         with self._lock:
             self._frame_pos = int(position * self._samplerate)
             self._busy = True
+            self._visualizer_envelope = 0.0
         self.equalizer.reset_state()
         self.is_playing = True
         self.started = True
+
+    def get_visualizer_data(self):
+        with self._lock:
+            if not self.is_playing or self._samples is None:
+                self._visualizer_envelope = 0.0
+                return (
+                    np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32),
+                    0.0,
+                )
+            end = self._frame_pos
+            samplerate = self._samplerate
+            window_frames = max(512, int(samplerate * 0.046))
+            samples = self._samples[max(0, end - window_frames):end]
+            previous = self._visualizer_envelope
+
+        if not len(samples):
+            return np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32), 0.0
+
+        levels, beat_level, envelope = analyze_audio_chunk(
+            samples,
+            samplerate,
+            previous,
+        )
+        self._visualizer_envelope = envelope
+        return levels, beat_level
 
     def get_position(self) -> float:
         """Playback position in seconds, adjusted for real output latency.

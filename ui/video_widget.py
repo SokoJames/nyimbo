@@ -1,7 +1,9 @@
 import re
 from functools import lru_cache
 
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QToolButton
+from PyQt6.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QToolButton,
+)
 from PyQt6.QtCore import Qt, QTimer, QEvent, QPoint, QRect, QSize, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap,
@@ -137,17 +139,17 @@ class VideoCaptionOverlay(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         max_text_width = max(40, self.width() - 32)
-        max_lines = max(1, min(3, self.height() // 72))
+        max_lines = max(1, min(3, self.height() // 20))
         font_size = max(
-            12,
-            min(22, round(min(self.width() / 34, self.height() / 14))),
+            10,
+            min(16, round(min(self.width() / 45, self.height() / 20))),
         )
         lines = []
         active_position = None
         font = None
         fm = None
 
-        for size in range(font_size, 11, -1):
+        for size in range(font_size, 9, -1):
             font = QFont("Segoe UI", size, QFont.Weight.Bold)
             painter.setFont(font)
             fm = painter.fontMetrics()
@@ -359,6 +361,12 @@ class VideoWidget(QWidget):
             self._hide_controls_if_pointer_outside
         )
         self._is_fullscreen = False
+        self._is_detached = False
+        app = QApplication.instance()
+        if app is not None:
+            app.applicationStateChanged.connect(
+                self._on_application_state_changed
+            )
         
     def resizeEvent(self, event):
         """Keep captions aligned with the native video surface."""
@@ -382,10 +390,7 @@ class VideoWidget(QWidget):
                 if self._is_fullscreen and event.type() == QEvent.Type.MouseMove:
                     self._reveal_fullscreen_controls()
             elif event.type() == QEvent.Type.Leave:
-                if self._is_fullscreen:
-                    self._controls_hide_timer.start()
-                else:
-                    self.controls_overlay.hide()
+                self._controls_hide_timer.start()
             elif event.type() == QEvent.Type.Hide:
                 if hasattr(self, "lyrics_overlay"):
                     self.lyrics_overlay.hide()
@@ -396,11 +401,25 @@ class VideoWidget(QWidget):
                 if self._is_fullscreen and event.type() == QEvent.Type.MouseMove:
                     self._reveal_fullscreen_controls()
             elif event.type() == QEvent.Type.Leave:
-                if self._is_fullscreen:
-                    self._controls_hide_timer.start()
-                else:
-                    self.controls_overlay.hide()
+                self._controls_hide_timer.start()
         return super().eventFilter(watched, event)
+
+    def set_detached(self, detached):
+        self._is_detached = bool(detached)
+        self.controls_overlay.set_detached(self._is_detached)
+        self._schedule_overlay_sync()
+
+    def _on_application_state_changed(self, _state):
+        self._sync_video_overlays()
+
+    def _application_can_show_overlays(self):
+        if self._is_detached:
+            return True
+        app = QApplication.instance()
+        return (
+            app is None
+            or app.applicationState() == Qt.ApplicationState.ApplicationActive
+        )
 
     def set_fullscreen(self, fullscreen):
         self._is_fullscreen = bool(fullscreen)
@@ -431,10 +450,14 @@ class VideoWidget(QWidget):
     def _sync_caption_overlay(self):
         if not hasattr(self, "lyrics_overlay"):
             return
-        if not self.lyrics_overlay.current_text or not self.video_surface.isVisible():
+        if (
+            not self.lyrics_overlay.current_text
+            or not self.video_surface.isVisible()
+            or not self._application_can_show_overlays()
+        ):
             self.lyrics_overlay.hide()
             return
-        content_rect = self._video_content_rect()
+        content_rect = self._caption_content_rect()
         origin = self.video_surface.mapToGlobal(content_rect.topLeft())
         geometry = QRect(origin, content_rect.size())
         changed = self.lyrics_overlay.geometry() != geometry
@@ -449,13 +472,16 @@ class VideoWidget(QWidget):
     def _sync_controls_overlay(self):
         if not hasattr(self, "controls_overlay"):
             return
-        if not self.video_surface.isVisible():
+        if (
+            not self.video_surface.isVisible()
+            or not self._application_can_show_overlays()
+        ):
             self.controls_overlay.hide()
             return
         content_rect = self._video_content_rect()
         origin = self.video_surface.mapToGlobal(content_rect.topLeft())
         x = origin.x() + content_rect.width() - self.controls_overlay.width() - 12
-        y = origin.y() + content_rect.height() - self.controls_overlay.height() - 12
+        y = origin.y() + 12
         geometry = QRect(QPoint(x, y), self.controls_overlay.size())
         changed = self.controls_overlay.geometry() != geometry
         if changed:
@@ -485,6 +511,19 @@ class VideoWidget(QWidget):
             (surface_rect.height() - height) // 2,
             width,
             height,
+        )
+
+    def _caption_content_rect(self):
+        content_rect = self._video_content_rect()
+        band_height = min(
+            150,
+            max(60, content_rect.height() // 3),
+        )
+        return QRect(
+            content_rect.x(),
+            content_rect.y() + content_rect.height() - band_height - 8,
+            content_rect.width(),
+            band_height,
         )
 
     def _cursor_over_video_surface(self):

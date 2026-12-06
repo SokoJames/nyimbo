@@ -1,4 +1,6 @@
-from PyQt6.QtWidgets import QToolBar, QToolButton, QLabel, QSlider, QFileDialog, QMessageBox
+from PyQt6.QtWidgets import (
+    QToolBar, QToolButton, QLabel, QSlider, QFileDialog, QMessageBox,
+)
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QFont, QIcon, QPixmap
 from core.utils import resource_path
@@ -117,33 +119,33 @@ class HeaderToolbar:
     def _toggle_recording(self):
         if self.parent.video_recorder.recording:
             # Stop recording
-            self.parent.video_recorder.stop_recording()
+            recording_stopped = self.parent.video_recorder.stop_recording()
             self.record_btn.setIcon(QIcon(resource_path("assets/icons/record.png")))
             self.record_btn.setText("Record")
             self.record_btn.setStyleSheet("")
             self.record_btn.setToolTip("Record lyrics video")
+            if not recording_stopped:
+                QMessageBox.critical(
+                    self.parent,
+                    "Recording failed",
+                    "The recording could not be finalized:\n"
+                    f"{self.parent.video_recorder.last_error}",
+                )
+                return
             
             # Get song title for default filename
             song_title = self.parent.dashboard.title_label.text()
-            if song_title == "No track selected":
-                song_title = "nyimbo_lyrics"
-            safe_title = "".join(c for c in song_title if c.isalnum() or c in (' ', '-', '_')).strip()
-            default_name = f"{safe_title} (Official Nyimbo Lyric Video).mp4"
+            default_path = self.parent._default_video_export_path(song_title)
             
             file_path, _ = QFileDialog.getSaveFileName(
-                self.parent, "Export Lyrics Video", default_name,
+                self.parent, "Export Lyrics Video", default_path,
                 "MP4 Video (*.mp4);;All Files (*)"
             )
             if file_path:
-                result = self.parent.video_recorder.export_video(
-                    file_path, self.parent.audio.file_path
+                self.parent._begin_video_export(
+                    file_path,
+                    song_title,
                 )
-                if result:
-                    QMessageBox.information(self.parent, "Success", "Video exported successfully!")
-                else:
-                    QMessageBox.critical(self.parent, "Error", "Export failed. Is FFmpeg installed?")
-            
-            self.parent.video_recorder.cleanup()
         else:
             # Restart song and start recording
             if self.parent.audio.file_path:
@@ -155,8 +157,15 @@ class HeaderToolbar:
                 if self.parent.video_recorder.start_recording():
                     self.record_btn.setIcon(QIcon(resource_path("assets/icons/recording.png")))
                     self.record_btn.setText("Stop")
-                    self.record_btn.setStyleSheet("QToolButton { color: #e74c3c; }")
+                    self.record_btn.setStyleSheet("QToolButton { color: #a0a0a0; }")
                     self.record_btn.setToolTip("Stop recording")
+                else:
+                    QMessageBox.warning(
+                        self.parent,
+                        "Could not start recording",
+                        self.parent.video_recorder.last_error
+                        or "The video recorder could not be started.",
+                    )
     
     def get_toolbar(self):
         return self.toolbar

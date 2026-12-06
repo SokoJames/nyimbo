@@ -2,11 +2,13 @@ import os
 import unittest
 from unittest.mock import Mock
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QPoint, QSize, Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QFont, QFontMetrics
-from PyQt6.QtMultimedia import QMediaPlayer
+from PyQt6.QtMultimedia import QAudioBuffer, QAudioFormat, QMediaPlayer
 from PyQt6.QtWidgets import QApplication, QMainWindow, QStackedWidget
 
 from core.video_engine import VideoEngine
@@ -54,6 +56,33 @@ class VideoBehaviorTests(unittest.TestCase):
 
         self.assertEqual(widget.video_size, QSize())
 
+    def test_video_audio_buffer_produces_spectrum_bars_and_beat_level(self):
+        engine = VideoEngine()
+        engine.is_playing = True
+        visualizer_data = []
+        engine.spectrum_changed.connect(
+            lambda levels, beat_level: visualizer_data.append(
+                (levels, beat_level)
+            )
+        )
+        audio_format = QAudioFormat()
+        audio_format.setSampleRate(48000)
+        audio_format.setChannelCount(2)
+        audio_format.setSampleFormat(QAudioFormat.SampleFormat.Float)
+        times = np.arange(1024, dtype=np.float32) / 48000
+        bass = 0.8 * np.sin(2 * np.pi * 60 * times)
+        stereo = np.column_stack((bass, bass)).astype(np.float32)
+
+        engine._on_audio_buffer_received(
+            QAudioBuffer(stereo.tobytes(), audio_format)
+        )
+
+        self.assertEqual(len(visualizer_data), 1)
+        self.assertGreater(len(visualizer_data[0][0]), 1)
+        self.assertGreater(float(np.max(visualizer_data[0][0])), 0)
+        self.assertGreater(visualizer_data[0][1], 0)
+        engine.cleanup()
+
     def test_caption_wraps_for_a_small_popout(self):
         overlay = VideoWidget().lyrics_overlay
         font = QFont("Segoe UI", 12, QFont.Weight.Bold)
@@ -93,7 +122,9 @@ class VideoBehaviorTests(unittest.TestCase):
         self.assertTrue(widget.lyrics_overlay.isVisible())
         self.assertEqual(
             widget.lyrics_overlay.geometry().topLeft(),
-            widget.video_surface.mapToGlobal(QPoint(0, 0)),
+            widget.video_surface.mapToGlobal(
+                widget._caption_content_rect().topLeft()
+            ),
         )
         stack.insertWidget(1, widget)
         popout.close()
@@ -121,28 +152,89 @@ class VideoBehaviorTests(unittest.TestCase):
             0.02,
         )
 
-    def test_video_popout_is_an_owned_tool_window(self):
-        widget = VideoWidget()
-        owner = QMainWindow()
-        window = FloatingVideoWindow(widget, owner)
-
-        self.assertIs(window.parentWidget(), owner)
-        self.assertTrue(window.windowFlags() & Qt.WindowType.Tool)
-
-    def test_fullscreen_can_be_toggled_on_the_popout(self):
+    def test_video_size_change_preserves_moved_popout_position(self):
         widget = VideoWidget()
         owner = QMainWindow()
         window = FloatingVideoWindow(widget, owner)
         window.show()
         self.app.processEvents()
 
-        window.toggle_fullscreen()
+        window.move(80, 100)
         self.app.processEvents()
-        self.assertTrue(window.isFullScreen())
+        position = window.pos()
+        window._fit_to_video_size(QSize(1080, 1920))
+
+        self.assertEqual(window.pos(), position)
+        window.close()
+
+    def test_caption_follows_a_dragged_popout_window(self):
+        widget = VideoWidget()
+        owner = QMainWindow()
+        window = FloatingVideoWindow(widget, owner)
+        widget.set_detached(True)
+        window.show()
+        widget.show()
+        widget.update_lyrics("Caption follows the video")
+        self.app.processEvents()
+        widget._sync_caption_overlay()
+
+        window.move(window.x() + 50, window.y() + 40)
+        self.app.processEvents()
+        widget._sync_caption_overlay()
+
+        expected = widget.video_surface.mapToGlobal(
+            widget._caption_content_rect().topLeft()
+        )
+        self.assertEqual(widget.lyrics_overlay.geometry().topLeft(), expected)
+        window.close()
+
+    def test_video_popout_is_a_topmost_tool_window_in_the_same_app(self):
+        widget = VideoWidget()
+        owner = QMainWindow()
+        window = FloatingVideoWindow(widget, owner)
+
+        self.assertIs(window.parentWidget(), owner)
+        self.assertTrue(window.windowFlags() & Qt.WindowType.Tool)
+        self.assertTrue(
+            window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        )
+
+    def test_video_popout_stays_visible_when_main_window_is_hidden(self):
+        widget = VideoWidget()
+        owner = QMainWindow()
+        window = FloatingVideoWindow(widget, owner)
+        owner.show()
+        window.show()
+        self.app.processEvents()
+
+        owner.hide()
+        window._force_show_unminimized()
+        self.app.processEvents()
+
+        self.assertTrue(window.isVisible())
+        window.close()
+
+    def test_fullscreen_can_be_toggled_on_the_popout(self):
+        widget = VideoWidget()
+        owner = QMainWindow()
+        window = FloatingVideoWindow(widget, owner)
+        widget.set_detached(True)
+        window.show()
+        widget.show()
+        widget.update_lyrics("Fullscreen captions remain visible")
+        self.app.processEvents()
 
         window.toggle_fullscreen()
         self.app.processEvents()
+        widget._sync_caption_overlay()
+        self.assertTrue(window.isFullScreen())
+        self.assertTrue(widget.lyrics_overlay.isVisible())
+
+        window.toggle_fullscreen()
+        self.app.processEvents()
+        widget._sync_caption_overlay()
         self.assertFalse(window.isFullScreen())
+        self.assertTrue(widget.lyrics_overlay.isVisible())
         window.close()
 
     def test_fullscreen_only_exposes_edit_and_popout_controls(self):
