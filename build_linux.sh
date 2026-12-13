@@ -50,6 +50,11 @@ python3 -m venv "${BUILD_ROOT}/venv"
 BUILD_PYTHON="${BUILD_ROOT}/venv/bin/python"
 "$BUILD_PYTHON" -m pip install -r requirements.txt pyinstaller moviepy
 
+set --
+if [[ -f "config/youtube_oauth_client.json" ]]; then
+    set -- --add-data "config/youtube_oauth_client.json:config"
+fi
+
 "$BUILD_PYTHON" -m PyInstaller --clean --noconfirm --onedir \
     --name "$APP_NAME" \
     --distpath "$PYI_DIST" \
@@ -57,6 +62,7 @@ BUILD_PYTHON="${BUILD_ROOT}/venv/bin/python"
     --add-data "assets:assets" \
     --add-data "version.txt:." \
     --add-data "LICENSE:." \
+    "$@" \
     --hidden-import PyQt6.QtCore \
     --hidden-import PyQt6.QtGui \
     --hidden-import PyQt6.QtWidgets \

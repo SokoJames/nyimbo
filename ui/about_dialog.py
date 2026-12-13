@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap, QDesktopServices, QIcon
 from PyQt6.QtCore import QUrl
-from core.utils import resource_path
+from core.utils import app_logo_path, get_app_version, resource_path
 from ui.authors_page import AuthorsPage
 from ui.license_page import LicensePage
 from ui.credits_page import CreditsPage
@@ -37,7 +37,7 @@ class AboutPage(QWidget):
         # Logo
         logo_label = QLabel()
         logo_label.setObjectName("aboutLogo")
-        logo_pixmap = QPixmap(resource_path("assets/icons/logo.png"))
+        logo_pixmap = QPixmap(app_logo_path())
         if not logo_pixmap.isNull():
             logo_label.setPixmap(logo_pixmap.scaled(80, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -60,11 +60,19 @@ class AboutPage(QWidget):
         self.main_layout.addSpacing(10)
         
         # Version
-        version_label = QLabel("Version 1.0.0")
+        version_label = QLabel(f"Version {get_app_version()}")
         version_label.setObjectName("aboutVersion")
         version_label.setFont(QFont("Segoe UI", 10))
         version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.main_layout.addWidget(version_label)
+
+        if self.parent and hasattr(self.parent, "check_for_updates"):
+            update_btn = QPushButton("Check for Updates")
+            update_btn.setObjectName("aboutUpdatesBtn")
+            update_btn.setFont(QFont("Segoe UI", 9))
+            update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            update_btn.clicked.connect(lambda: self.parent.check_for_updates(manual=True))
+            self.main_layout.addWidget(update_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         
         self.main_layout.addSpacing(10)
         

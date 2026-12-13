@@ -39,6 +39,7 @@ if not defined BUILD_ARCH (
 
 set "BUILD_STEM=%APP_NAME%-v%VERSION%-%BUILD_DATE%-%BUILD_OS%-%BUILD_ARCH%"
 set "PYI_DIST=dist\windows-build"
+set "PYI_APP_DIR=%PYI_DIST%\nyimbo"
 set "PYI_WORK=build\windows-build"
 set "PACKAGE_DIR=dist\%BUILD_STEM%-portable"
 set "PACKAGE_ZIP=dist\%BUILD_STEM%-portable.zip"
@@ -59,8 +60,8 @@ if errorlevel 1 (
     echo ERROR: Executable build failed.
     exit /b 1
 )
-if not exist "%PYI_DIST%\%APP_EXE%" (
-    echo ERROR: Expected executable was not created: %PYI_DIST%\%APP_EXE%
+if not exist "%PYI_APP_DIR%\%APP_EXE%" (
+    echo ERROR: Expected executable was not created: %PYI_APP_DIR%\%APP_EXE%
     exit /b 1
 )
 
@@ -70,7 +71,8 @@ echo [3/4] Preparing metadata for manual Inno Setup compilation...
     echo #define BuildDate "%BUILD_DATE%"
     echo #define BuildOS "%BUILD_OS%"
     echo #define BuildArchitecture "%BUILD_ARCH%"
-    echo #define MyAppExePath "%PYI_DIST%\%APP_EXE%"
+    echo #define MyAppExePath "%PYI_APP_DIR%\%APP_EXE%"
+    echo #define MyAppBundlePath "%PYI_APP_DIR%\*"
 ) > "%BUILD_METADATA%"
 if errorlevel 1 (
     echo ERROR: Could not write installer metadata.
@@ -78,14 +80,12 @@ if errorlevel 1 (
 )
 
 echo [4/4] Creating portable archive...
-if not exist "%PACKAGE_DIR%\assets\icons" mkdir "%PACKAGE_DIR%\assets\icons"
-copy /Y "%PYI_DIST%\%APP_EXE%" "%PACKAGE_DIR%\"
-if errorlevel 1 exit /b 1
-xcopy /E /I /Y "assets\icons" "%PACKAGE_DIR%\assets\icons" >nul
-if errorlevel 1 exit /b 1
-copy /Y "version.txt" "%PACKAGE_DIR%\"
-if errorlevel 1 exit /b 1
-copy /Y "LICENSE" "%PACKAGE_DIR%\" >nul
+if not exist "%PACKAGE_DIR%" mkdir "%PACKAGE_DIR%"
+xcopy /E /I /Y "%PYI_APP_DIR%\*" "%PACKAGE_DIR%\" >nul
+if errorlevel 1 (
+    echo ERROR: Could not copy the portable application bundle.
+    exit /b 1
+)
 powershell -NoProfile -Command "Compress-Archive -Path '%PACKAGE_DIR%\*' -DestinationPath '%PACKAGE_ZIP%' -Force"
 if errorlevel 1 (
     echo ERROR: Portable archive creation failed.

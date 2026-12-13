@@ -2,15 +2,16 @@ import base64
 import hashlib
 import os
 import re
+import tempfile
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QSplitter,
+    QMainWindow, QDialog, QWidget, QVBoxLayout, QSplitter,
     QFileDialog, QMenuBar, QMenu, QStatusBar,
     QMessageBox, QProgressDialog
 )
 from PyQt6.QtCore import (
-    Qt, QDate, QTimer, QSettings, QThreadPool, QStandardPaths, pyqtSlot,
+    Qt, QDate, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSlot,
 )
-from PyQt6.QtGui import QAction, QFont, QIcon, QPixmap
+from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QPixmap
 
 from mutagen.mp3 import MP3
 from mutagen.id3 import (
@@ -22,12 +23,25 @@ from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
 from core.audio_engine import AudioDecodeWorker, AudioEngine
+from core.media_library import MEDIA_EXTENSIONS
 from core.video_engine import VideoEngine
 from core.lyrics_engine import LyricsEngine
 from core.lyrics_worker import LyricsFetchWorker
 from core.sync_engine import WordAlignmentWorker
-from core.utils import resource_path
+from core.updater import (
+    GITHUB_RELEASES_PAGE_URL,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+    launch_downloaded_update,
+    select_release_asset,
+)
+from core.utils import get_app_version, high_quality_cover_pixmap, resource_path
 from config.themes import get_theme
+from config.youtube import (
+    YOUTUBE_OAUTH_CLIENT_JSON_PATH,
+    get_youtube_oauth_client_config,
+    is_placeholder_oauth_client_json,
+)
 from ui.header_toolbar import HeaderToolbar
 from ui.playlist_panel import PlaylistPanel
 from ui.dashboard_panel import DashboardPanel
@@ -38,8 +52,11 @@ from ui.metadata_prompt import MetadataPrompt
 from ui.lyrics_sync_dialog import LyricsSyncDialog, LyricsTimingDialog
 from ui.floating_lyrics import FloatingLyrics
 from ui.equalizer_panel import EqualizerPanel
+from ui.youtube_upload_dialog import YouTubeUploadDialog
 from core.video_recorder import VideoExportWorker, VideoRecorder
 from core.equalizer import EQ_PRESETS
+from core.youtube_uploader import YouTubeUploadWorker
+from core.video_templates import VIDEO_TEMPLATES, DEFAULT_TEMPLATE_ID
 
 
 class MainWindow(QMainWindow):
@@ -105,16 +122,52 @@ class MainWindow(QMainWindow):
             self.dashboard.set_configured_lyric_font_size(
                 max(12, min(48, self._saved_lyric_font_size))
             )
+        saved_template = self.settings.value(
+            "dashboard/template_id", "", type=str
+        )
+        self._dashboard_template_id = (
+            saved_template
+            if saved_template in {t["id"] for t in VIDEO_TEMPLATES}
+            else ""
+        )
+        self.dashboard.set_template(self._dashboard_template_id)
         self.equalizer_panel = EqualizerPanel(self)
+        self._video_captions_enabled = self.settings.value(
+            "video/captions_enabled", True, type=bool
+        )
         self.video_widget = VideoWidget()
+        self.video_widget.set_captions_enabled(self._video_captions_enabled)
         self.video_widget.popout_requested.connect(self.toggle_video_popout)
         self.video_widget.fullscreen_requested.connect(self.toggle_video_fullscreen)
         self.video_widget.edit_lyrics_requested.connect(self.upload_and_sync_lyrics)
+        self.video_widget.captions_toggled.connect(self._on_video_captions_toggled)
         self.video_engine.set_video_output(self.video_widget.video_surface)
         self._word_alignment_pool = QThreadPool(self)
         self._word_alignment_pool.setMaxThreadCount(1)
         self._audio_load_pool = QThreadPool(self)
         self._audio_load_pool.setMaxThreadCount(2)
+        self._youtube_pool = QThreadPool(self)
+        self._youtube_pool.setMaxThreadCount(1)
+        self._youtube_worker = None
+        self._youtube_action = ""
+        self._youtube_progress_dialog = None
+        self._youtube_cleanup_video_path = None
+        self._pending_youtube_upload = None
+        self._youtube_token_path = os.path.join(
+            QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.AppDataLocation
+            ) or os.path.expanduser("~"),
+            "youtube_token.json",
+        )
+        if os.path.isfile(self._youtube_token_path):
+            channel_title = self.settings.value(
+                "youtube/channel_title", "", type=str
+            )
+            self.header.youtube_btn.setToolTip(
+                f"YouTube channel connected: {channel_title}"
+                if channel_title
+                else "YouTube channel connected"
+            )
         
         self.setup_ui()
         self.setup_menubar()
@@ -138,6 +191,14 @@ class MainWindow(QMainWindow):
         self._video_export_title = ""
         self._video_export_automatic = False
         self._video_export_progress_dialog = None
+        self._update_check_worker = None
+        self._update_download_worker = None
+        self._update_progress_dialog = None
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.timeout.connect(self.check_for_updates_silently)
+        self._update_check_timer.start(3000)
+        QTimer.singleShot(0, self.playlist_panel.start_library_scan)
     
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")
@@ -165,6 +226,9 @@ class MainWindow(QMainWindow):
         self.content_stack.insertWidget(1, self.video_widget)
         self.content_stack.addWidget(self.about_page)
         self.content_stack.addWidget(self.equalizer_panel.get_page())
+        self.content_stack.addWidget(
+            self.dashboard.get_video_templates_page()
+        )
         self._wire_equalizer()
     
     def setup_menubar(self):
@@ -172,77 +236,296 @@ class MainWindow(QMainWindow):
         
         media_menu = menubar.addMenu("Media")
         
-        open_action = QAction(QIcon(resource_path("assets/icons/file.png")), "Open File...", media_menu)
+        open_action = QAction(self.header.icon("file.png"), "Open File...", media_menu)
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.open_file)
         media_menu.addAction(open_action)
         
-        open_folder_action = QAction(QIcon(resource_path("assets/icons/folder-music.png")), "Open Folder...", media_menu)
+        open_folder_action = QAction(self.header.icon("folder-music.png"), "Open Folder...", media_menu)
         open_folder_action.setShortcut("Ctrl+Shift+O")
         open_folder_action.triggered.connect(self.open_folder)
         media_menu.addAction(open_folder_action)
         
         media_menu.addSeparator()
         
-        open_video_action = QAction(QIcon(resource_path("assets/icons/video.png")), "Open Video...", media_menu)
+        open_video_action = QAction(self.header.icon("video.png"), "Open Video...", media_menu)
         open_video_action.setShortcut("Ctrl+V")
         open_video_action.triggered.connect(self.open_video_file)
         media_menu.addAction(open_video_action)
         
         media_menu.addSeparator()
         
-        open_lrc_action = QAction(QIcon(resource_path("assets/icons/lyrics.png")), "Import Lyrics...", media_menu)
+        open_lrc_action = QAction(self.header.icon("lyrics.png"), "Import Lyrics...", media_menu)
         open_lrc_action.setShortcut("Ctrl+L")
         open_lrc_action.triggered.connect(self.open_lrc_file)
         media_menu.addAction(open_lrc_action)
         
         media_menu.addSeparator()
         
-        quit_action = QAction(QIcon(resource_path("assets/icons/exit.png")), "Quit", media_menu)
+        quit_action = QAction(self.header.icon("exit.png"), "Quit", media_menu)
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         media_menu.addAction(quit_action)
         
         playback_menu = menubar.addMenu("Playback")
         
-        play_action = QAction(QIcon(resource_path("assets/icons/play.png")), "Play/Pause", playback_menu)
+        play_action = QAction(self.header.icon("play.png"), "Play/Pause", playback_menu)
         play_action.setShortcut("Space")
         play_action.triggered.connect(self.toggle_playback)
         playback_menu.addAction(play_action)
         
-        stop_action = QAction(QIcon(resource_path("assets/icons/stop.png")), "Stop", playback_menu)
+        stop_action = QAction(self.header.icon("stop.png"), "Stop", playback_menu)
         stop_action.triggered.connect(self.stop_playback)
         playback_menu.addAction(stop_action)
         
         playback_menu.addSeparator()
         
-        prev_song_action = QAction(QIcon(resource_path("assets/icons/media-skip-backward-6.png")), "Previous Song", playback_menu)
+        prev_song_action = QAction(self.header.icon("media-skip-backward-6.png"), "Previous Song", playback_menu)
         prev_song_action.setShortcut("P")
         prev_song_action.triggered.connect(self.prev_song)
         playback_menu.addAction(prev_song_action)
 
-        next_song_action = QAction(QIcon(resource_path("assets/icons/media-skip-forward-6.png")), "Next Song", playback_menu)
+        next_song_action = QAction(self.header.icon("media-skip-forward-6.png"), "Next Song", playback_menu)
         next_song_action.setShortcut("N")
         next_song_action.triggered.connect(self.next_song)
         playback_menu.addAction(next_song_action)
         
         view_menu = menubar.addMenu("View")
         
-        self.theme_action = QAction(QIcon(resource_path("assets/icons/theme.png")), "Switch to Light Mode", view_menu)
+        self.theme_action = QAction(self.header.icon("theme.png"), "Switch to Light Mode", view_menu)
         self.theme_action.setShortcut("Ctrl+T")
         self.theme_action.triggered.connect(self.toggle_theme)
         view_menu.addAction(self.theme_action)
-        
+
+
         help_menu = menubar.addMenu("Help")
-        
-        about_action = QAction(QIcon(resource_path("assets/icons/about.png")), "About", help_menu)
+
+        check_updates_action = QAction(
+            self.header.icon("update.png"), "Check for Updates...", help_menu
+        )
+        check_updates_action.triggered.connect(lambda: self.check_for_updates(manual=True))
+        help_menu.addAction(check_updates_action)
+
+        about_action = QAction(self.header.icon("about.png"), "About", help_menu)
         about_action.triggered.connect(self.show_about_page)
         help_menu.addAction(about_action)
     
     def setup_statusbar(self):
         self.statusbar = QStatusBar()
         self.setStatusBar(self.statusbar)
-        self.statusbar.showMessage("Welcome to Nyimbo")
+        self.statusbar.hide()
+
+    def _show_status_message(self, message: str, timeout_ms: int = 0):
+        bar = self.statusBar()
+        if bar is not None:
+            bar.showMessage(message, timeout_ms)
+
+    def check_for_updates_silently(self):
+        self.check_for_updates(manual=False)
+
+    def check_for_updates(self, manual: bool = True):
+        if (
+            self._update_check_worker is not None
+            and self._update_check_worker.isRunning()
+        ):
+            if manual:
+                self._show_status_message("Already checking for updates...", 5000)
+            return
+        if (
+            self._update_download_worker is not None
+            and self._update_download_worker.isRunning()
+        ):
+            if manual:
+                self._show_status_message("An update download is already in progress.", 5000)
+            return
+
+        if manual:
+            self._show_status_message("Checking GitHub releases for updates...", 5000)
+        worker = UpdateCheckWorker(get_app_version(), manual=manual, parent=self)
+        self._update_check_worker = worker
+        worker.check_finished.connect(self._on_update_check_finished)
+        worker.start()
+
+    @pyqtSlot(bool, object, str)
+    def _on_update_check_finished(self, manual, release, error):
+        worker = self._update_check_worker
+        self._update_check_worker = None
+        if worker is not None:
+            worker.wait()
+            worker.deleteLater()
+
+        if error:
+            if manual:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Update Check Failed")
+                box.setText(
+                    "Could not check GitHub releases for updates.\n\n"
+                    f"Details: {error}"
+                )
+                open_btn = box.addButton(
+                    "Open Releases Page", QMessageBox.ButtonRole.ActionRole
+                )
+                box.addButton(QMessageBox.StandardButton.Ok)
+                box.exec()
+                if box.clickedButton() == open_btn:
+                    QDesktopServices.openUrl(QUrl(GITHUB_RELEASES_PAGE_URL))
+            return
+
+        if not release:
+            if manual:
+                self._show_status_message(
+                    f"Nyimbo v{get_app_version()} is up to date.", 8000
+                )
+                QMessageBox.information(
+                    self,
+                    "Up to Date",
+                    f"You are already using the latest version of Nyimbo (v{get_app_version()}).",
+                )
+            return
+
+        skipped = self.settings.value("updates/skipped_version", "", type=str)
+        if not manual and skipped and skipped == release["version"]:
+            return
+
+        self._prompt_update_available(release, manual=manual)
+
+    def _prompt_update_available(self, release: dict, manual: bool = False):
+        current = get_app_version()
+        latest = release.get("version") or release.get("tag_name") or ""
+        notes = (release.get("body") or "").strip()
+        if len(notes) > 600:
+            notes = notes[:600].rstrip() + "..."
+
+        asset = select_release_asset(release.get("assets") or [])
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Update Available")
+        summary = (
+            f"A new version of Nyimbo is available!\n\n"
+            f"Current version: v{current}\n"
+            f"Latest version: v{latest}"
+        )
+        if notes:
+            summary += f"\n\nRelease notes:\n{notes}"
+        box.setText(summary)
+
+        download_btn = None
+        if asset is not None:
+            download_btn = box.addButton(
+                "Download & Install", QMessageBox.ButtonRole.AcceptRole
+            )
+        view_btn = box.addButton(
+            "View on GitHub", QMessageBox.ButtonRole.ActionRole
+        )
+        skip_btn = None
+        if not manual:
+            skip_btn = box.addButton(
+                "Skip This Version", QMessageBox.ButtonRole.DestructiveRole
+            )
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if download_btn is not None and clicked == download_btn:
+            self._start_update_download(asset, latest)
+        elif clicked == view_btn:
+            QDesktopServices.openUrl(
+                QUrl(release.get("html_url") or GITHUB_RELEASES_PAGE_URL)
+            )
+        elif skip_btn is not None and clicked == skip_btn:
+            self.settings.setValue("updates/skipped_version", latest)
+
+    def _start_update_download(self, asset: dict, version_str: str):
+        if (
+            self._update_download_worker is not None
+            and self._update_download_worker.isRunning()
+        ):
+            return
+        self._show_status_message(f"Downloading Nyimbo v{version_str}...")
+        worker = UpdateDownloadWorker(
+            asset["url"],
+            asset["name"],
+            expected_sha256=asset.get("digest") or "",
+            parent=self,
+        )
+        self._update_download_worker = worker
+        progress = QProgressDialog(
+            f"Downloading Nyimbo v{version_str}...",
+            "Cancel",
+            0,
+            100,
+            self,
+        )
+        progress.setWindowTitle("Downloading Update")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(worker.cancel)
+        progress.show()
+        self._update_progress_dialog = progress
+
+        worker.download_progress.connect(self._on_update_download_progress)
+        worker.download_finished.connect(self._on_update_download_finished)
+        worker.start()
+
+    @pyqtSlot(int, int)
+    def _on_update_download_progress(self, downloaded, total):
+        dialog = self._update_progress_dialog
+        if dialog is None:
+            return
+        if total > 0:
+            dialog.setRange(0, 100)
+            dialog.setValue(min(100, int(downloaded * 100 / total)))
+        else:
+            dialog.setRange(0, 0)
+
+    @pyqtSlot(bool, str)
+    def _on_update_download_finished(self, succeeded, result):
+        worker = self._update_download_worker
+        self._update_download_worker = None
+        dialog = self._update_progress_dialog
+        self._update_progress_dialog = None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+        if worker is not None:
+            worker.wait()
+            worker.deleteLater()
+
+        if not succeeded:
+            self._show_status_message("Update download failed.", 8000)
+            if "canceled" not in result.lower():
+                QMessageBox.warning(
+                    self,
+                    "Update Download Failed",
+                    f"Could not download the update:\n{result}",
+                )
+            return
+
+        try:
+            launched, should_quit = launch_downloaded_update(result)
+        except OSError as exc:
+            launched, should_quit = False, False
+            QMessageBox.warning(
+                self,
+                "Update Ready",
+                f"Update downloaded to:\n{result}\n\nCould not launch automatically: {exc}",
+            )
+            return
+
+        if should_quit:
+            self.close()
+            return
+        if launched:
+            self._show_status_message(f"Update downloaded to: {result}", 15000)
+            QMessageBox.information(
+                self,
+                "Update Downloaded",
+                f"The update was downloaded to:\n{result}",
+            )
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(result))
     
     def show_about_page(self):
         self.about_page.apply_theme()
@@ -296,8 +579,10 @@ class MainWindow(QMainWindow):
             return
 
         self.content_stack.setCurrentIndex(1)
-        window = FloatingVideoWindow(self.video_widget, self)
-        if position is not None:
+        window = FloatingVideoWindow(
+            self.video_widget, self, fullscreen=fullscreen
+        )
+        if position is not None and not fullscreen:
             window.move(position)
         self._floating_video_window = window
         self._update_playback_timer_rate()
@@ -305,6 +590,7 @@ class MainWindow(QMainWindow):
         window.return_requested.connect(self._return_video_to_main)
         window.fullscreen_changed.connect(self._on_video_fullscreen_changed)
         self.video_widget.set_detached(True)
+        self.hide()
         if fullscreen:
             window.return_to_main_after_fullscreen = True
             window.showFullScreen()
@@ -314,17 +600,28 @@ class MainWindow(QMainWindow):
         window.raise_()
         window.activateWindow()
         self.video_widget.show()
-        self.video_widget._schedule_overlay_sync()
-        self.hide()
-        QTimer.singleShot(0, window._force_show_unminimized)
-        QTimer.singleShot(0, self._refresh_video_caption)
-        QTimer.singleShot(100, self._refresh_video_caption)
+        self.video_widget._sync_video_overlays()
+        self._refresh_video_caption()
 
     def _refresh_video_caption(self):
         if not self._is_video_mode or not self.lyrics_engine.has_lyrics():
             return
         self._on_video_position_changed(self.video_engine.get_position())
         self.video_widget._sync_caption_overlay()
+
+    def toggle_video_captions(self, enabled=None):
+        if enabled is None:
+            enabled = not self._video_captions_enabled
+        self._on_video_captions_toggled(bool(enabled))
+
+    def _on_video_captions_toggled(self, enabled):
+        enabled = bool(enabled)
+        self._video_captions_enabled = enabled
+        self.settings.setValue("video/captions_enabled", enabled)
+        if self.video_widget.is_captions_enabled() != enabled:
+            self.video_widget.set_captions_enabled(enabled)
+        if enabled:
+            self._refresh_video_caption()
 
     def _update_playback_timer_rate(self):
         popout_active = (
@@ -350,8 +647,8 @@ class MainWindow(QMainWindow):
 
     def _on_video_fullscreen_changed(self, fullscreen):
         self.video_widget.set_fullscreen(fullscreen)
-        QTimer.singleShot(0, self.video_widget._sync_video_overlays)
-        QTimer.singleShot(0, self._refresh_video_caption)
+        self.video_widget._sync_video_overlays()
+        self._refresh_video_caption()
         window = self._floating_video_window
         if (
             not fullscreen
@@ -383,6 +680,8 @@ class MainWindow(QMainWindow):
             self.showNormal()
             self.raise_()
             self.activateWindow()
+        self.video_widget._sync_video_overlays()
+        self._refresh_video_caption()
 
     def _on_video_popout_closed(self):
         window = self._floating_video_window
@@ -415,6 +714,7 @@ class MainWindow(QMainWindow):
         text_secondary = t["text_secondary"]
         accent = t["accent"]
         accent_text = "#222222" if self.dark_mode else "#ffffff"
+        selected_item_text = "#ffffff" if self.dark_mode else "#000000"
         border = t["border"]
         hover = t["hover"]
         header_bg = t["header_bg"]
@@ -441,7 +741,7 @@ class MainWindow(QMainWindow):
             #playlistWidget, #playlistVideos, #playlistSingles {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; font-size: 12px; padding: 6px; }}
             #playlistWidget::item, #playlistVideos::item, #playlistSingles::item {{ padding: 0px; border: none; border-radius: 8px; }}
             #playlistWidget::item:hover, #playlistVideos::item:hover, #playlistSingles::item:hover {{ background-color: {hover}; }}
-            #playlistWidget::item:selected, #playlistVideos::item:selected, #playlistSingles::item:selected {{ background-color: {hover}; border-left: 3px solid {accent}; }}
+            #playlistWidget::item:selected, #playlistVideos::item:selected, #playlistSingles::item:selected {{ background-color: {hover}; color: {selected_item_text}; border-left: 3px solid {accent}; }}
             #playlistWidget::item:selected:hover, #playlistVideos::item:selected:hover, #playlistSingles::item:selected:hover {{ background-color: {hover}; }}
             #playlistTabs::pane {{ border: none; }}
             #playlistTabs QTabBar::tab {{ color: {text_secondary}; background-color: {sidebar_bg}; border: none; padding: 8px 10px; }}
@@ -475,8 +775,9 @@ class MainWindow(QMainWindow):
             QCalendarWidget#metaYearCalendar QAbstractItemView::item:selected {{ color: {accent_text}; background-color: {accent}; }}
             #progressFrame {{ background-color: {surface}; border-top: 1px solid {border}; }}
             QLabel {{ color: {text}; background: transparent; }}
-            QLineEdit, QTextEdit, #metaComment {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; font-size: 12px; }}
-            QLineEdit:focus, QTextEdit:focus {{ border-color: {accent}; }}
+            QLineEdit, QTextEdit, QPlainTextEdit, #metaComment {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; font-size: 12px; }}
+            QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {accent}; }}
+            QListWidget {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 6px; }}
             QPushButton {{ background-color: {hover}; color: {text}; border: none; border-radius: 4px; padding: 8px 16px; }}
             QPushButton:hover {{ background-color: {hover}; color: {text}; }}
             #saveMetaBtn {{ background-color: {accent}; color: {accent_text}; font-weight: bold; }}
@@ -503,9 +804,15 @@ class MainWindow(QMainWindow):
             QMenu::item {{ padding: 6px 30px 6px 12px; border-radius: 3px; }}
             QMenu::item:selected {{ background-color: {hover}; color: {text}; }}
             QMenu::separator {{ height: 1px; background: {border}; margin: 3px 8px; }}
-            QScrollBar:vertical {{ background: {scroll_bg}; width: 8px; }}
-            QScrollBar::handle:vertical {{ background: {border}; border-radius: 4px; min-height: 30px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+            QScrollBar:vertical {{ background: {surface}; width: 10px; margin: 0; border-radius: 5px; }}
+            QScrollBar::horizontal {{ background: {surface}; height: 10px; margin: 0; border-radius: 5px; }}
+            QScrollBar::handle:vertical {{ background: {text_secondary}; border-radius: 4px; min-height: 30px; margin: 1px; }}
+            QScrollBar::handle:horizontal {{ background: {text_secondary}; border-radius: 4px; min-width: 30px; margin: 1px; }}
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {accent}; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; border: none; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
             QSplitter::handle {{ background-color: {border}; }}
             QScrollArea {{ border: none; background: transparent; }}
             QLabel#aboutLogo {{ }}
@@ -515,6 +822,8 @@ class MainWindow(QMainWindow):
             QLabel#aboutSeparator {{ background-color: {border}; }}
             QPushButton#aboutGitHub {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
             QPushButton#aboutGitHub:hover {{ opacity: 0.7; }}
+            QPushButton#aboutUpdatesBtn {{ color: {accent}; background-color: transparent; border: 1px solid {border}; border-radius: 4px; padding: 5px 14px; }}
+            QPushButton#aboutUpdatesBtn:hover {{ background-color: {hover}; }}
             QLabel#aboutContribute {{ color: {text_secondary}; }}
             QPushButton#aboutAuthorsBtn {{ color: {accent}; background-color: transparent; border: none; text-decoration: underline; }}
             QPushButton#aboutAuthorsBtn:hover {{ opacity: 0.7; }}
@@ -568,9 +877,22 @@ class MainWindow(QMainWindow):
     
     def toggle_repeat(self):
         self.repeat_mode = (self.repeat_mode + 1) % 3
-        tips = {0: "Repeat: Off", 1: "Repeat: One", 2: "Repeat: All"}
-        self.header.repeat_btn.setToolTip(tips[self.repeat_mode])
+        self._update_repeat_button()
         self._update_repeat_style()
+
+    def _update_repeat_button(self):
+        icon = (
+            "media-playlist-repeat-1.png"
+            if self.repeat_mode == 1
+            else "media-playlist-repeat.png"
+        )
+        self.header.repeat_btn.setIcon(
+            QIcon(resource_path(os.path.join("assets", "icons", icon)))
+        )
+        tips = {0: "Repeat: Off", 1: "Repeat: One", 2: "Repeat: All"}
+        self.header.repeat_btn.setToolTip(
+            tips.get(self.repeat_mode, tips[0])
+        )
     
     def toggle_shuffle(self):
         self.shuffle_mode = not self.shuffle_mode
@@ -598,8 +920,307 @@ class MainWindow(QMainWindow):
             return
         self.content_stack.setCurrentIndex(2)
 
+    def show_youtube_menu(self):
+        menu = QMenu(self)
+        connected = os.path.isfile(self._youtube_token_path)
+        channel_title = (
+            self.settings.value("youtube/channel_title", "", type=str)
+            if connected
+            else ""
+        )
+        if connected:
+            status_action = menu.addAction(
+                f"Connected: {channel_title}"
+                if channel_title
+                else "YouTube channel connected"
+            )
+            status_action.setEnabled(False)
+            menu.addSeparator()
+        connect_label = (
+            "Switch / Reconnect YouTube channel..."
+            if connected else "Connect YouTube channel..."
+        )
+        connect_action = menu.addAction(connect_label)
+        menu.addSeparator()
+        disconnect_action = menu.addAction("Disconnect channel")
+        disconnect_action.setEnabled(connected)
+        busy = self._youtube_worker is not None
+        connect_action.setEnabled(not busy)
+        disconnect_action.setEnabled(connected and not busy)
+        connect_action.triggered.connect(self.connect_youtube_account)
+        disconnect_action.triggered.connect(self.disconnect_youtube_account)
+        menu.exec(
+            self.header.youtube_btn.mapToGlobal(
+                self.header.youtube_btn.rect().bottomLeft()
+            )
+        )
+
+    def _resolve_youtube_auth(self):
+        client_config = get_youtube_oauth_client_config()
+        if client_config is not None:
+            return None, client_config
+        client_secrets_path = self._ensure_youtube_client_secrets()
+        if not client_secrets_path:
+            return None, None
+        return client_secrets_path, None
+
+    def _ensure_youtube_client_secrets(self):
+        configured_path = self.settings.value(
+            "youtube/client_secrets_path", "", type=str
+        )
+        if (
+            configured_path
+            and os.path.isfile(configured_path)
+            and not is_placeholder_oauth_client_json(configured_path)
+        ):
+            return configured_path
+
+        bundled_path = resource_path(YOUTUBE_OAUTH_CLIENT_JSON_PATH)
+        if os.path.isfile(bundled_path) and not is_placeholder_oauth_client_json(
+            bundled_path
+        ):
+            return bundled_path
+
+        QMessageBox.warning(
+            self,
+            "YouTube unavailable",
+            "YouTube integration is not configured in this build of Nyimbo.",
+        )
+        return None
+
+    def connect_youtube_account(self):
+        client_secrets_path, client_config = self._resolve_youtube_auth()
+        if client_secrets_path or client_config:
+            self._start_youtube_worker(
+                client_secrets_path,
+                action="connect",
+                client_config=client_config,
+                force_reauth=True,
+            )
+
+    def _start_youtube_worker(
+        self,
+        client_secrets_path,
+        action,
+        video_path=None,
+        title="",
+        description="",
+        visibility="private",
+        client_config=None,
+        force_reauth=False,
+        cleanup_video_path=None,
+    ):
+        if self._youtube_worker is not None:
+            self.statusBar().showMessage(
+                "A YouTube operation is already in progress."
+            )
+            return
+        worker = YouTubeUploadWorker(
+            client_secrets_path,
+            self._youtube_token_path,
+            video_path,
+            title,
+            description,
+            visibility,
+            client_config=client_config,
+            force_reauth=force_reauth,
+        )
+        worker.signals.progress.connect(self._on_youtube_upload_progress)
+        worker.signals.completed.connect(self._on_youtube_operation_completed)
+        worker.signals.failed.connect(self._on_youtube_operation_failed)
+        self._youtube_worker = worker
+        self._youtube_action = action
+        self._youtube_cleanup_video_path = cleanup_video_path
+        if action == "upload":
+            self._youtube_progress_dialog = QProgressDialog(
+                "Uploading video to YouTube...",
+                "",
+                0,
+                100,
+                self,
+            )
+            self._youtube_progress_dialog.setCancelButton(None)
+            self._youtube_progress_dialog.setWindowTitle("YouTube upload")
+            self._youtube_progress_dialog.setWindowModality(
+                Qt.WindowModality.NonModal
+            )
+            self._youtube_progress_dialog.setAutoClose(False)
+            self._youtube_progress_dialog.setAutoReset(False)
+            self._youtube_progress_dialog.setMinimumDuration(0)
+            self._youtube_progress_dialog.show()
+            self.statusBar().showMessage("Uploading video to YouTube...")
+        else:
+            self.statusBar().showMessage(
+                "Waiting for YouTube channel authorization in your browser..."
+            )
+        self._youtube_pool.start(worker)
+
+    @pyqtSlot(int)
+    def _on_youtube_upload_progress(self, progress):
+        if self._youtube_progress_dialog is not None:
+            self._youtube_progress_dialog.setValue(progress)
+
+    def _close_youtube_progress(self):
+        progress_dialog = self._youtube_progress_dialog
+        self._youtube_progress_dialog = None
+        if progress_dialog is not None:
+            progress_dialog.close()
+            progress_dialog.deleteLater()
+
+    def _cleanup_youtube_temp_video(self):
+        temp_path = self._youtube_cleanup_video_path
+        self._youtube_cleanup_video_path = None
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+    @pyqtSlot(str)
+    def _on_youtube_operation_completed(self, result):
+        action = self._youtube_action
+        worker = self._youtube_worker
+        self._youtube_action = ""
+        self._youtube_worker = None
+        self._close_youtube_progress()
+        self._cleanup_youtube_temp_video()
+        if action == "connect":
+            channel_title = getattr(worker, "connected_channel_title", "")
+            if not channel_title and result.startswith("Connected YouTube channel: "):
+                channel_title = result.split("Connected YouTube channel: ", 1)[1].strip()
+            if channel_title:
+                self.settings.setValue("youtube/channel_title", channel_title)
+                self.header.youtube_btn.setToolTip(
+                    f"YouTube channel connected: {channel_title}"
+                )
+            else:
+                self.header.youtube_btn.setToolTip(
+                    "YouTube channel connected"
+                )
+            self.statusBar().showMessage(result, 10000)
+            QMessageBox.information(self, "YouTube channel connected", result)
+            return
+
+        self.statusBar().showMessage(
+            f"YouTube upload complete: {result}", 15000
+        )
+        result_dialog = QMessageBox(self)
+        result_dialog.setWindowTitle("YouTube upload complete")
+        result_dialog.setTextFormat(Qt.TextFormat.RichText)
+        result_dialog.setText(
+            "Your video was uploaded. It may take a little while to process.<br>"
+            f"<a href='{result}'>{result}</a>"
+        )
+        result_dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        result_dialog.exec()
+
+    @pyqtSlot(str)
+    def _on_youtube_operation_failed(self, error):
+        action = self._youtube_action
+        self._youtube_action = ""
+        self._youtube_worker = None
+        self._close_youtube_progress()
+        self._cleanup_youtube_temp_video()
+        if action == "connect":
+            self.header.youtube_btn.setToolTip(
+                "Connect to YouTube or upload a video"
+            )
+        self.statusBar().showMessage(f"YouTube operation failed: {error}", 15000)
+        QMessageBox.warning(
+            self,
+            "YouTube operation failed",
+            error,
+        )
+
+    def disconnect_youtube_account(self):
+        answer = QMessageBox.question(
+            self,
+            "Disconnect YouTube",
+            "Remove Nyimbo's saved YouTube authorization from this computer?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if os.path.exists(self._youtube_token_path):
+            try:
+                os.remove(self._youtube_token_path)
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "Could not disconnect YouTube",
+                    f"The saved authorization could not be removed: {exc}",
+                )
+                return
+        self.settings.remove("youtube/channel_title")
+        self.header.youtube_btn.setToolTip(
+            "Connect to YouTube or upload a video"
+        )
+        self.statusBar().showMessage("YouTube channel disconnected.", 10000)
+
     def show_equalizer_panel(self):
         self.content_stack.setCurrentIndex(4)
+
+    def show_video_templates(self):
+        page = self.dashboard.video_templates_page
+        page.set_mode("record")
+        page.refresh()
+        self.content_stack.setCurrentWidget(page)
+
+    def show_lyrics_options_menu(self, anchor):
+        menu = QMenu(self)
+        sync_action = menu.addAction("Sync lyrics...")
+        template_action = menu.addAction("Change template...")
+        sync_action.triggered.connect(
+            lambda: self.upload_and_sync_lyrics()
+        )
+        template_action.triggered.connect(self.choose_dashboard_template)
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def choose_dashboard_template(self):
+        page = self.dashboard.video_templates_page
+        page.set_mode("dashboard")
+        if self._dashboard_template_id:
+            page.select_template(self._dashboard_template_id)
+        page.refresh()
+        self.content_stack.setCurrentWidget(page)
+
+    def set_dashboard_template(self, template_id):
+        self._dashboard_template_id = template_id
+        self.settings.setValue("dashboard/template_id", template_id)
+        self.dashboard.set_template(template_id)
+        self.content_stack.setCurrentIndex(1 if self._is_video_mode else 0)
+
+    def start_video_recording(self, template_id):
+        self.video_recorder.template_id = template_id
+        self.audio.stop()
+        self.audio.play()
+        self.timer.start()
+        self.header.set_play_icon(self.header.icon("pause.png"))
+
+        if self.video_recorder.start_recording():
+            self.video_recorder.write_frame(
+                "", "", "", position_seconds=0.0
+            )
+            self._update_playback_timer_rate()
+            self.header.record_btn.setIcon(
+                self.header.icon("recording.png")
+            )
+            self.header.record_btn.setText("Stop")
+            self.header.record_btn.setStyleSheet(
+                "QToolButton { color: #a0a0a0; }"
+            )
+            self.header.record_btn.setToolTip("Stop recording")
+            self.show_lyrics_view()
+            return
+
+        QMessageBox.warning(
+            self,
+            "Could not start recording",
+            self.video_recorder.last_error
+            or "The video recorder could not be started.",
+        )
 
     def _wire_equalizer(self):
         ep = self.equalizer_panel
@@ -967,30 +1588,34 @@ class MainWindow(QMainWindow):
         return "image/jpeg"
     
     def _show_meta_cover(self, data):
-        try:
-            pixmap = QPixmap()
-            pixmap.loadFromData(data)
-            if pixmap.isNull():
-                pixmap = QPixmap(resource_path("assets/icons/song.png"))
-            scaled = pixmap.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self.dashboard.meta_cover.setPixmap(scaled)
-        except Exception as e:
-            print(f"Could not preview cover image: {e}")
-            self.dashboard.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        dpr = self.dashboard.meta_cover.devicePixelRatioF()
+        pixmap = high_quality_cover_pixmap(data, 120, 120, dpr=dpr)
+        if pixmap.isNull():
+            pixmap = high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"), 120, 120, dpr=dpr
+            )
+        self.dashboard.meta_cover.setPixmap(pixmap)
     
     def metadata_load_cover(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Images (*.png *.jpg *.jpeg)")
         if path:
             with open(path, 'rb') as f:
                 self.new_cover_data = f.read()
-            pixmap = QPixmap(path)
-            scaled = pixmap.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self.dashboard.meta_cover.setPixmap(scaled)
+            dpr = self.dashboard.meta_cover.devicePixelRatioF()
+            pixmap = high_quality_cover_pixmap(self.new_cover_data, 120, 120, dpr=dpr)
+            if pixmap.isNull():
+                pixmap = high_quality_cover_pixmap(path, 120, 120, dpr=dpr)
+            self.dashboard.meta_cover.setPixmap(pixmap)
     
     def metadata_remove_cover(self):
         self.new_cover_data = None
         self.original_cover = None
-        self.dashboard.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        dpr = self.dashboard.meta_cover.devicePixelRatioF()
+        self.dashboard.meta_cover.setPixmap(
+            high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"), 120, 120, dpr=dpr
+            )
+        )
     
     def save_metadata(self):
         file_path = self._current_media_path
@@ -1172,6 +1797,30 @@ class MainWindow(QMainWindow):
             self.playlist_panel.add_item(file_path)
             self.load_audio(file_path)
     
+    def open_external_paths(self, paths):
+        first_media = None
+        for raw_path in paths or ():
+            if not raw_path:
+                continue
+            path = os.path.abspath(raw_path)
+            if os.path.isdir(path):
+                self.playlist_panel.add_album(
+                    path, select_tab=False, load_first_audio=False
+                )
+            elif os.path.isfile(path) and (
+                path.lower().endswith(MEDIA_EXTENSIONS)
+                or VideoEngine.is_video_file(path)
+            ):
+                self.playlist_panel.add_item(path, select_tab=False)
+                if first_media is None:
+                    first_media = path
+
+        if first_media:
+            self.load_audio(first_media, autoplay=True)
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
     def open_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder", "", QFileDialog.Option.ShowDirsOnly)
         if folder:
@@ -1336,16 +1985,19 @@ class MainWindow(QMainWindow):
             return
 
         if initial_content is None:
-            initial_content = self.lyrics_engine.find_or_extract_lyrics(
-                self._current_media_path
-            )
-            if not initial_content and self.lyrics_engine.has_lyrics():
+            if self.lyrics_engine.has_lyrics():
                 initial_content = self._current_lyrics_as_lrc()
+            else:
+                initial_content = self.lyrics_engine.find_or_extract_lyrics(
+                    self._current_media_path,
+                    allow_subprocess=False,
+                )
 
         self._cancel_lyrics_fetch()
         self._lyrics_pending_fetch = None
         self._lyrics_sync_active = True
         self._lyrics_sync_song_finished = False
+        self.video_widget.controls_overlay.hide()
         dialog_parent = (
             self._floating_video_window
             if self._floating_video_window is not None
@@ -1361,7 +2013,6 @@ class MainWindow(QMainWindow):
             pause_playback=self._pause_lyrics_sync_playback,
             is_song_done=self._is_lyrics_sync_song_done,
         )
-        dialog.setStyleSheet(self.styleSheet())
         dialog.check_online_requested.connect(
             lambda: self.check_online_lyrics(dialog)
         )
@@ -1408,7 +2059,7 @@ class MainWindow(QMainWindow):
         self.dashboard.set_current_lyric("")
         self.dashboard.set_prev_lyric("")
         self.dashboard.set_next_lyric("")
-        status = "Synced lyrics saved with the media."
+        status = "Lyrics saved with the media."
         if self.lyrics_engine.last_persistence_error:
             status += " " + self.lyrics_engine.last_persistence_error
         self.statusbar.showMessage(status)
@@ -1518,6 +2169,8 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "Video playback error", message)
 
     def load_audio(self, file_path, autoplay=True):
+        if file_path:
+            file_path = os.path.abspath(file_path)
         keep_video_popout = (
             self._floating_video_window is not None
             and self._floating_video_window.isVisible()
@@ -1546,6 +2199,7 @@ class MainWindow(QMainWindow):
         self._cancel_lyrics_fetch()
         self._lyrics_pending_fetch = None
         self._current_media_path = file_path
+        self.settings.setValue("playlist/current_path", file_path or "")
         self._pending_audio_autoplay = autoplay
         self._sync_offset = 0.0
         self._song_finish_guard = False
@@ -1570,7 +2224,7 @@ class MainWindow(QMainWindow):
         self.dashboard.current_time.setText("00:00")
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.progress_slider.clear_spectrum()
-        self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+        self.header.set_play_icon(self.header.icon("play.png"))
         self.setWindowTitle(f"Nyimbo - Loading {os.path.basename(file_path)}")
         self.statusbar.showMessage(f"Loading {os.path.basename(file_path)}...")
 
@@ -1589,16 +2243,14 @@ class MainWindow(QMainWindow):
             return
 
         self.content_stack.setCurrentIndex(0)
-        self.dashboard.song_info.show()
+        self.dashboard.set_song_info_visible(True)
         self.dashboard.title_label.setText(os.path.basename(file_path))
         self.dashboard.artist_label.clear()
         self.playlist_panel.set_playing_path(file_path)
+        dpr = self.dashboard.cover_label.devicePixelRatioF()
         self.dashboard.cover_label.setPixmap(
-            QPixmap(resource_path("assets/icons/song.png")).scaled(
-                56,
-                56,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
             )
         )
         worker = AudioDecodeWorker(request_id, file_path)
@@ -1668,7 +2320,7 @@ class MainWindow(QMainWindow):
             self.dashboard.title_label.clear()
             self.dashboard.artist_label.clear()
         else:
-            self.dashboard.song_info.show()
+            self.dashboard.set_song_info_visible(True)
             self.dashboard.title_label.setText(title or display_name)
             self.dashboard.artist_label.setText(
                 self._format_artist_display(
@@ -1691,7 +2343,16 @@ class MainWindow(QMainWindow):
         if autoplay:
             self._start_playback()
         else:
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+            self.header.set_play_icon(self.header.icon("play.png"))
+
+        # First play with no chosen template: let the user pick one.
+        # This must come after _start_playback(), which resets the stack.
+        if (
+            autoplay
+            and not self._is_video_mode
+            and not self._dashboard_template_id
+        ):
+            self.choose_dashboard_template()
 
         # Look for lyrics
         lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
@@ -1706,13 +2367,13 @@ class MainWindow(QMainWindow):
         if autoplay and self._is_video_mode:
             # Start lyrics search for video
             self.dashboard.set_current_lyric("Searching lyrics online...")
-            self.statusbar.showMessage(f"Searching lyrics for: {artist or '?'} - {title or display_name}...")
-            self._start_lyrics_autofetch(file_path, artist, title)
+            self.statusbar.showMessage(f"Searching lyrics for: {primary_artist or '?'} - {title or display_name}...")
+            self._start_lyrics_autofetch(file_path, primary_artist, title)
         elif autoplay and not self._is_video_mode:
             self.dashboard.set_current_lyric("Searching lyrics online...")
-            self._start_lyrics_autofetch(file_path, artist, title)
+            self._start_lyrics_autofetch(file_path, primary_artist, title)
         else:
-            self._lyrics_pending_fetch = (file_path, artist, title)
+            self._lyrics_pending_fetch = (file_path, primary_artist, title)
             self.dashboard.set_current_lyric("Lyrics Not Found")
 
     def _start_playback(self):
@@ -1729,7 +2390,7 @@ class MainWindow(QMainWindow):
                 self._audio_started = True
             
             self.timer.start()
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+            self.header.set_play_icon(self.header.icon("pause.png"))
             self._video_started = True
         else:
             # Audio only
@@ -1737,7 +2398,7 @@ class MainWindow(QMainWindow):
                 self.audio.play()
                 self.content_stack.setCurrentIndex(0)
                 self.timer.start()
-                self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+                self.header.set_play_icon(self.header.icon("pause.png"))
                 self._audio_started = True
 
     def show_lyrics_view(self):
@@ -1767,9 +2428,23 @@ class MainWindow(QMainWindow):
             )
             artist = artist or guessed_artist
             title = title or guessed_title
-        if not title:
-            dialog.set_online_lookup_result(error="Add the song title before searching.")
+        artist = artist or ""
+        title = title or ""
+        prompt = MetadataPrompt(
+            self,
+            file_path,
+            artist,
+            title,
+            search_mode=True,
+        )
+        if (
+            prompt.exec() != MetadataPrompt.DialogCode.Accepted
+            or not prompt.accepted
+        ):
+            dialog.set_online_lookup_result(error="Lyrics search cancelled.")
             return
+        artist, title = prompt.get_artist_title()
+        dialog.online_status_label.setText("Searching online...")
         self._start_lyrics_worker(
             file_path,
             artist,
@@ -1824,9 +2499,13 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
             return
         if worker.sync_dialog is not None:
-            error = str(worker.error) if worker.error is not None else None
-            if not worker.content and not error:
-                error = self.lyrics_engine.last_error
+            error = None
+            if not worker.content:
+                error = (
+                    "Online search failed. Please try again."
+                    if worker.error is not None
+                    else "No lyrics found. Check the artist and title, then search again."
+                )
             worker.sync_dialog.set_online_lookup_result(worker.content, error)
             worker.deleteLater()
             return
@@ -2024,30 +2703,102 @@ class MainWindow(QMainWindow):
             print(f"Could not read tagged title/artist for '{file_path}': {e}")
         return '', '', [], []
 
-    def _load_cover_art(self, file_path):
+    @staticmethod
+    def _extract_cover_art_bytes(file_path):
+        """Return the highest-quality cover image bytes embedded or beside file_path."""
+        ext = os.path.splitext(file_path)[1].lower()
         try:
-            ext = os.path.splitext(file_path)[1].lower()
-            cover_data = None
             if ext == '.mp3':
                 audio = MP3(file_path, ID3=ID3)
                 if audio.tags:
-                    for tag in audio.tags.values():
-                        if hasattr(tag, 'data'): cover_data = tag.data; break
+                    apics = [
+                        tag for tag in audio.tags.values()
+                        if getattr(tag, 'FrameID', None) == 'APIC' and getattr(tag, 'data', None)
+                    ]
+                    if apics:
+                        apics.sort(
+                            key=lambda tag: (getattr(tag, 'type', 0) == 3, len(tag.data)),
+                            reverse=True,
+                        )
+                        return bytes(apics[0].data)
             elif ext == '.flac':
                 audio = FLAC(file_path)
-                if audio.pictures: cover_data = audio.pictures[0].data
-            elif ext == '.m4a':
+                if audio.pictures:
+                    pics = sorted(
+                        audio.pictures,
+                        key=lambda pic: (getattr(pic, 'type', 0) == 3, len(pic.data)),
+                        reverse=True,
+                    )
+                    return bytes(pics[0].data)
+            elif ext in ('.m4a', '.mp4'):
                 audio = MP4(file_path)
-                if audio.tags and 'covr' in audio.tags: cover_data = audio.tags['covr'][0]
-            if cover_data:
-                pixmap = QPixmap(); pixmap.loadFromData(cover_data)
-                self.dashboard.cover_label.setPixmap(pixmap.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                self.current_cover_data = cover_data
-                return
+                if audio.tags and 'covr' in audio.tags and audio.tags['covr']:
+                    best = max(audio.tags['covr'], key=lambda item: len(bytes(item)))
+                    return bytes(best)
+            elif ext == '.ogg':
+                audio = OggVorbis(file_path)
+                if audio.tags and audio.tags.get('metadata_block_picture'):
+                    best_data = None
+                    best_score = (-1, -1)
+                    for encoded in audio.tags.get('metadata_block_picture'):
+                        raw = base64.b64decode(encoded)
+                        if len(raw) < 32:
+                            continue
+                        pic_type = int.from_bytes(raw[0:4], 'big')
+                        mime_len = int.from_bytes(raw[4:8], 'big')
+                        pos = 8 + mime_len
+                        if pos + 4 > len(raw):
+                            continue
+                        desc_len = int.from_bytes(raw[pos:pos + 4], 'big')
+                        pos += 4 + desc_len + 16
+                        if pos + 4 > len(raw):
+                            continue
+                        pic_len = int.from_bytes(raw[pos:pos + 4], 'big')
+                        pos += 4
+                        pic_bytes = raw[pos:pos + pic_len]
+                        score = (1 if pic_type == 3 else 0, len(pic_bytes))
+                        if pic_bytes and score > best_score:
+                            best_score = score
+                            best_data = pic_bytes
+                    if best_data:
+                        return best_data
         except Exception as e:
             print(f"Could not load cover art for '{file_path}': {e}")
+
+        folder = os.path.dirname(os.path.abspath(file_path))
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            entries = []
+        image_exts = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+        candidates = [e for e in entries if e.lower().endswith(image_exts)]
+        for preferred in ('cover', 'folder', 'album', 'front'):
+            for candidate in candidates:
+                if os.path.splitext(candidate)[0].lower() == preferred:
+                    try:
+                        with open(os.path.join(folder, candidate), 'rb') as handle:
+                            return handle.read()
+                    except OSError:
+                        pass
+        return None
+
+    def _load_cover_art(self, file_path):
+        dpr = self.dashboard.cover_label.devicePixelRatioF()
+        cover_data = self._extract_cover_art_bytes(file_path)
+        if cover_data:
+            pixmap = high_quality_cover_pixmap(
+                cover_data, 56, 56, dpr=dpr, crop_square=True
+            )
+            if not pixmap.isNull():
+                self.dashboard.cover_label.setPixmap(pixmap)
+                self.current_cover_data = cover_data
+                return
         self.current_cover_data = None
-        self.dashboard.cover_label.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.dashboard.cover_label.setPixmap(
+            high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
+            )
+        )
     
     def toggle_playback(self):
         if self._audio_loading:
@@ -2068,7 +2819,7 @@ class MainWindow(QMainWindow):
                     self.audio.pause()
                 self.timer.stop()
                 self.dashboard.progress_slider.clear_spectrum()
-                self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+                self.header.set_play_icon(self.header.icon("play.png"))
                 self._video_started = False
                 self._audio_started = False
             else:
@@ -2084,7 +2835,7 @@ class MainWindow(QMainWindow):
                     self.audio.play()
                     self._audio_started = True
                 self.timer.start()
-                self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+                self.header.set_play_icon(self.header.icon("pause.png"))
                 self._video_started = True
                 
                 if self._lyrics_pending_fetch:
@@ -2104,7 +2855,7 @@ class MainWindow(QMainWindow):
             self.audio.pause()
             self.timer.stop()
             self.dashboard.progress_slider.clear_spectrum()
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+            self.header.set_play_icon(self.header.icon("play.png"))
             self._audio_started = False
         else:
             if self.seek_pending is not None:
@@ -2116,8 +2867,10 @@ class MainWindow(QMainWindow):
             else:
                 self.audio.resume()
             self.timer.start()
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+            self.header.set_play_icon(self.header.icon("pause.png"))
             self.show_lyrics_view()
+            if not self._dashboard_template_id:
+                self.choose_dashboard_template()
             self._audio_started = True
             
             if first_play and self._lyrics_pending_fetch:
@@ -2142,7 +2895,7 @@ class MainWindow(QMainWindow):
         self._audio_loaded = False
         self._video_started = False
         self._audio_started = False
-        self.header.set_play_icon(QIcon(resource_path("assets/icons/play.png")))
+        self.header.set_play_icon(self.header.icon("play.png"))
         self.floating_lyrics.clear_lyrics()
         self.floating_lyrics.hide()
         self.dashboard.progress_slider.setValue(0)
@@ -2176,7 +2929,7 @@ class MainWindow(QMainWindow):
         
         if not self.timer.isActive():
             self.timer.start()
-            self.header.set_play_icon(QIcon(resource_path("assets/icons/pause.png")))
+            self.header.set_play_icon(self.header.icon("pause.png"))
     
     def on_slider_pressed(self): pass
     
@@ -2211,7 +2964,9 @@ class MainWindow(QMainWindow):
         icon = "high"
         for t, n in icons.items():
             if value <= t: icon = n; break
-        self.header.set_volume_icon(QIcon(resource_path(f"assets/icons/audio-volume-{icon}.png")))
+        self.header.set_volume_icon(
+            self.header.icon(f"audio-volume-{icon}.png")
+        )
     
     def change_font_size(self, size):
         size = max(12, min(48, int(size)))
@@ -2223,7 +2978,10 @@ class MainWindow(QMainWindow):
 
     def _on_video_position_changed(self, position):
         """Drive video captions from each rendered frame's timestamp."""
-        if not self.lyrics_engine.has_lyrics():
+        if (
+            not self.video_widget.is_captions_enabled()
+            or not self.lyrics_engine.has_lyrics()
+        ):
             return
         current, idx = self.lyrics_engine.get_current_lyric(position * 1000)
         active_word = self.lyrics_engine.get_current_word_index(
@@ -2236,7 +2994,6 @@ class MainWindow(QMainWindow):
     
     def update_playback(self):
         """Update UI during playback with proper sync."""
-        self._update_playback_timer_rate()
         if self._is_video_mode:
             if not self.video_engine.is_playing:
                 return
@@ -2319,24 +3076,34 @@ class MainWindow(QMainWindow):
 
         if self.video_recorder.is_recording:
             song_title = self.dashboard.title_label.text()
-            default_path = self._default_video_export_path(song_title)
-            output_path, _ = QFileDialog.getSaveFileName(
-                self,
-                "Export Lyrics Video",
-                default_path,
-                "MP4 Video (*.mp4);;All Files (*)",
-            )
-            if output_path:
-                if not os.path.splitext(output_path)[1]:
-                    output_path += ".mp4"
-                self._begin_video_export(output_path, song_title, automatic=True)
-            else:
+            if hasattr(self.video_recorder, "stop_recording"):
                 self.video_recorder.stop_recording()
-                self.statusBar().showMessage(
-                    "Export canceled. Finalizing the silent recording in the "
-                    f"background at {self.video_recorder.output_path}.",
-                    15000,
+            if hasattr(self, "_update_playback_timer_rate"):
+                self._update_playback_timer_rate()
+            if hasattr(self, "_reset_record_button"):
+                self._reset_record_button()
+            if (
+                getattr(self, "_youtube_token_path", "")
+                and os.path.isfile(self._youtube_token_path)
+            ):
+                self._prompt_after_recording(song_title, automatic=True)
+            else:
+                default_path = self._default_video_export_path(song_title)
+                output_path, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Export Lyrics Video",
+                    default_path,
+                    "MP4 Video (*.mp4);;All Files (*)",
                 )
+                if output_path:
+                    if not os.path.splitext(output_path)[1]:
+                        output_path += ".mp4"
+                    self._begin_video_export(output_path, song_title, automatic=True)
+                else:
+                    if hasattr(self.video_recorder, "cleanup"):
+                        self.video_recorder.cleanup()
+                    if hasattr(self, "statusBar"):
+                        self.statusBar().showMessage("Recording export canceled.", 10000)
 
         if self.repeat_mode == 1:
             self._song_finish_guard = False
@@ -2384,6 +3151,108 @@ class MainWindow(QMainWindow):
             suffix += 1
         return output_path
 
+    def _reset_record_button(self):
+        self.header.record_btn.setIcon(
+            self.header.icon("record.png")
+        )
+        self.header.record_btn.setText("Record")
+        self.header.record_btn.setStyleSheet("")
+        self.header.record_btn.setToolTip("Record lyrics video")
+
+    def _prompt_after_recording(self, song_title, automatic=False):
+        self._reset_record_button()
+        default_path = self._default_video_export_path(song_title)
+        youtube_connected = bool(
+            getattr(self, "_youtube_token_path", "")
+            and os.path.isfile(self._youtube_token_path)
+        )
+
+        if not youtube_connected:
+            file_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Lyrics Video",
+                default_path,
+                "MP4 Video (*.mp4);;All Files (*)",
+            )
+            if file_path:
+                self._begin_video_export(file_path, song_title, automatic=automatic)
+            else:
+                self.video_recorder.cleanup()
+                self.statusBar().showMessage("Recording export canceled.", 10000)
+            return
+
+        choice_dialog = QMessageBox(self)
+        choice_dialog.setWindowTitle("Recording complete")
+        choice_dialog.setText(
+            f'Recording finished for "{song_title}".\n\n'
+            "Would you like to export the video or upload it directly to YouTube?"
+        )
+        export_button = choice_dialog.addButton(
+            "Export Video",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        upload_button = choice_dialog.addButton(
+            "Upload to YouTube",
+            QMessageBox.ButtonRole.ActionRole,
+        )
+        choice_dialog.addButton(
+            "Cancel",
+            QMessageBox.ButtonRole.RejectRole,
+        )
+        choice_dialog.exec()
+        clicked = choice_dialog.clickedButton()
+
+        if clicked == export_button:
+            file_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Lyrics Video",
+                default_path,
+                "MP4 Video (*.mp4);;All Files (*)",
+            )
+            if file_path:
+                self._begin_video_export(file_path, song_title, automatic=automatic)
+            else:
+                self.video_recorder.cleanup()
+                self.statusBar().showMessage("Recording export canceled.", 10000)
+            return
+
+        if clicked == upload_button:
+            upload_dialog = YouTubeUploadDialog(default_path, self)
+            if upload_dialog.exec() != QDialog.DialogCode.Accepted:
+                self.video_recorder.cleanup()
+                self.statusBar().showMessage("YouTube upload canceled.", 10000)
+                return
+            client_secrets_path, client_config = self._resolve_youtube_auth()
+            if not client_secrets_path and not client_config:
+                self.video_recorder.cleanup()
+                return
+            title, description, visibility = upload_dialog.upload_details()
+            fd, temp_upload_path = tempfile.mkstemp(
+                prefix="nyimbo_youtube_",
+                suffix=".mp4",
+            )
+            os.close(fd)
+            self._pending_youtube_upload = {
+                "title": title,
+                "description": description,
+                "visibility": visibility,
+                "client_secrets_path": client_secrets_path,
+                "client_config": client_config,
+                "temp_video_path": temp_upload_path,
+            }
+            if not self._begin_video_export(
+                temp_upload_path,
+                song_title,
+                automatic=automatic,
+            ):
+                self._pending_youtube_upload = None
+                if os.path.exists(temp_upload_path):
+                    os.remove(temp_upload_path)
+            return
+
+        self.video_recorder.cleanup()
+        self.statusBar().showMessage("Recording discarded.", 10000)
+
     def _begin_video_export(self, output_path, song_title, automatic=False, fps=None):
         if (
             self._video_export_worker is not None
@@ -2394,7 +3263,7 @@ class MainWindow(QMainWindow):
             output_path += ".mp4"
 
         self.header.record_btn.setIcon(
-            QIcon(resource_path("assets/icons/record.png"))
+            self.header.icon("record.png")
         )
         self.header.record_btn.setText("Record")
         self.header.record_btn.setStyleSheet("")
@@ -2410,29 +3279,10 @@ class MainWindow(QMainWindow):
             fps,
             parent=self,
         )
-        self.statusBar().showMessage(
-            f'Exporting "{song_title}" to {output_path}. '
-            "You can continue using Nyimbo."
+        self._show_status_message(
+            f'Saving "{song_title}" to {output_path}...'
         )
-        self._video_export_progress_dialog = QProgressDialog(
-            f'Exporting "{song_title}"...',
-            "",
-            0,
-            100,
-            self,
-        )
-        self._video_export_progress_dialog.setCancelButton(None)
-        self._video_export_progress_dialog.setWindowTitle("Exporting video")
-        self._video_export_progress_dialog.setWindowModality(
-            Qt.WindowModality.NonModal
-        )
-        self._video_export_progress_dialog.setAutoClose(False)
-        self._video_export_progress_dialog.setAutoReset(False)
-        self._video_export_progress_dialog.setMinimumDuration(0)
-        self._video_export_progress_dialog.show()
-        self._video_export_worker.export_progress.connect(
-            self._on_video_export_progress
-        )
+        self._video_export_progress_dialog = None
         self._video_export_worker.export_completed.connect(
             self._on_video_export_completed
         )
@@ -2587,7 +3437,22 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
+        if self._youtube_worker is not None:
+            self.statusBar().showMessage(
+                "Wait for the YouTube connection or upload to finish before closing Nyimbo."
+            )
+            event.ignore()
+            return
+
         self._save_session()
+        self.playlist_panel.cancel_library_scan()
+        if self._update_check_timer.isActive():
+            self._update_check_timer.stop()
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            self._update_check_worker.wait(500)
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            self._update_download_worker.cancel()
+            self._update_download_worker.wait(500)
         self.floating_lyrics.close()
         self.timer.stop()
         self._audio_load_generation += 1
@@ -2617,8 +3482,10 @@ class MainWindow(QMainWindow):
         self._video_export_worker = None
         song_title = self._video_export_title
         automatic = self._video_export_automatic
+        pending_upload = self._pending_youtube_upload
         self._video_export_title = ""
         self._video_export_automatic = False
+        self._pending_youtube_upload = None
         progress_dialog = self._video_export_progress_dialog
         self._video_export_progress_dialog = None
         if progress_dialog is not None:
@@ -2631,15 +3498,34 @@ class MainWindow(QMainWindow):
         self.header.record_btn.setEnabled(True)
 
         if succeeded:
+            if pending_upload is not None:
+                self._start_youtube_worker(
+                    pending_upload["client_secrets_path"],
+                    action="upload",
+                    video_path=result,
+                    title=pending_upload["title"],
+                    description=pending_upload["description"],
+                    visibility=pending_upload["visibility"],
+                    client_config=pending_upload["client_config"],
+                    cleanup_video_path=pending_upload["temp_video_path"],
+                )
+                return
+
             status = (
                 f'Export complete for "{song_title}": '
                 f"{result}"
             )
-            self.statusBar().showMessage(status, 15000)
-            if not automatic:
-                QMessageBox.information(self, "Success", status)
+            self._show_status_message(status, 15000)
+            self.playlist_panel.add_item(result)
         else:
-            self.statusBar().showMessage(
+            if pending_upload is not None:
+                temp_path = pending_upload.get("temp_video_path")
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+            self._show_status_message(
                 f'Export failed for "{song_title}".',
                 15000,
             )
@@ -2660,6 +3546,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("playback/repeat_mode", self.repeat_mode)
         self.settings.setValue("playback/shuffle_mode", self.shuffle_mode)
         self.settings.setValue("ui/dark_mode", self.dark_mode)
+        self.settings.setValue("video/captions_enabled", self._video_captions_enabled)
         self.settings.setValue("ui/geometry", self.saveGeometry())
 
     def _restore_session(self):
@@ -2669,19 +3556,33 @@ class MainWindow(QMainWindow):
         for p in paths or []:
             if p and os.path.exists(p):
                 if os.path.isdir(p):
-                    self.playlist_panel.add_album(p)
+                    self.playlist_panel.add_album(
+                        p, select_tab=False, load_first_audio=False
+                    )
                 elif os.path.isfile(p):
-                    self.playlist_panel.add_item(p)
+                    self.playlist_panel.add_item(p, select_tab=False)
         self.header.volume_slider.setValue(self.settings.value("playback/volume", 80, type=int))
         self.repeat_mode = self.settings.value("playback/repeat_mode", 0, type=int)
-        tips = {0: "Repeat: Off", 1: "Repeat: One", 2: "Repeat: All"}
-        self.header.repeat_btn.setToolTip(tips.get(self.repeat_mode, "Repeat: Off"))
+        if self.repeat_mode not in (0, 1, 2):
+            self.repeat_mode = 0
+        self._update_repeat_button()
         self.shuffle_mode = self.settings.value("playback/shuffle_mode", False, type=bool)
         self.header.shuffle_btn.setToolTip(f"Shuffle: {'On' if self.shuffle_mode else 'Off'}")
         self.dark_mode = self.settings.value("ui/dark_mode", False, type=bool)
+        self._on_video_captions_toggled(
+            self.settings.value("video/captions_enabled", True, type=bool)
+        )
         geometry = self.settings.value("ui/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
         current_path = self.settings.value("playlist/current_path", "", type=str)
         if current_path and os.path.isfile(current_path):
             self.load_audio(current_path, autoplay=False)
+        elif self.playlist_panel.list_widget.count() > 0:
+            self.playlist_panel._set_current_tab(0)
+        elif self.playlist_panel.singles_list.count() > 0:
+            self.playlist_panel._set_current_tab(2)
+        elif self.playlist_panel.videos_list.count() > 0:
+            self.playlist_panel._set_current_tab(1)
+        else:
+            self.playlist_panel._set_current_tab(0)

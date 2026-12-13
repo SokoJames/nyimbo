@@ -10,6 +10,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
+from core.utils import get_app_version
+
 
 class LyricsLookupFailed(Exception):
     """Raised when lrclib couldn't be reached at all (timeout/DNS/no
@@ -87,9 +89,13 @@ class LyricsEngine:
         if self._not_found_cache.pop(key, None) is not None:
             self._save_not_found_cache()
 
-    def find_or_extract_lyrics(self, audio_path: str) -> Optional[str]:
+    def find_or_extract_lyrics(
+        self, audio_path: str, allow_subprocess: bool = True
+    ) -> Optional[str]:
         """Prefer embedded lyrics, with legacy sidecars as a read-only fallback."""
-        embedded = self.extract_embedded_lyrics(audio_path)
+        embedded = self.extract_embedded_lyrics(
+            audio_path, allow_subprocess=allow_subprocess
+        )
         if embedded:
             return embedded
 
@@ -252,6 +258,7 @@ class LyricsEngine:
                 encoding="utf-8",
                 errors="replace",
                 timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode:
                 raise RuntimeError(
@@ -358,6 +365,7 @@ class LyricsEngine:
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return cls._parse_ffmetadata_tag(result.stdout, tag_names)
 
@@ -395,7 +403,9 @@ class LyricsEngine:
         audio.save()
         return True
     
-    def extract_embedded_lyrics(self, audio_path: str) -> Optional[str]:
+    def extract_embedded_lyrics(
+        self, audio_path: str, allow_subprocess: bool = True
+    ) -> Optional[str]:
         """Extract embedded lyrics from audio file."""
         try:
             ext = os.path.splitext(audio_path)[1].lower()
@@ -435,7 +445,9 @@ class LyricsEngine:
                             return audio.tags["\xa9lyr"][0]
                     except Exception as e:
                         print(f"Error reading MP4 lyrics: {e}")
-                return self._extract_ffmetadata_lyrics(audio_path)
+                if allow_subprocess:
+                    return self._extract_ffmetadata_lyrics(audio_path)
+                return None
         except Exception as e:
             print(f"Error extracting lyrics: {e}")
         return None
@@ -454,7 +466,7 @@ class LyricsEngine:
             # always fall through to /api/search below regardless.
             params = urllib.parse.urlencode({'artist_name': artist, 'track_name': title})
             url = f"https://lrclib.net/api/get?{params}"
-            req = urllib.request.Request(url, headers={'User-Agent': 'LyricsPlayer/2.0', 'Accept': 'application/json'})
+            req = urllib.request.Request(url, headers={'User-Agent': f'Nyimbo/{get_app_version()}', 'Accept': 'application/json'})
             with urllib.request.urlopen(req, timeout=10) as response:
                 reached_server = True
                 data = json.loads(response.read().decode())
@@ -472,7 +484,7 @@ class LyricsEngine:
         try:
             params = urllib.parse.urlencode({'q': f"{artist} {title}"})
             url = f"https://lrclib.net/api/search?{params}"
-            req = urllib.request.Request(url, headers={'User-Agent': 'LyricsPlayer/2.0', 'Accept': 'application/json'})
+            req = urllib.request.Request(url, headers={'User-Agent': f'Nyimbo/{get_app_version()}', 'Accept': 'application/json'})
             with urllib.request.urlopen(req, timeout=10) as response:
                 reached_server = True
                 results = json.loads(response.read().decode())

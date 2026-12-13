@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QTimer, QSize, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon
-from core.utils import resource_path
+from core.utils import high_quality_icon, resource_path
 
 
 class EnterSyncList(QListWidget):
@@ -73,8 +73,8 @@ class LyricsSyncDialog(QDialog):
         if current and current != content.strip():
             answer = QMessageBox.question(
                 self,
-                "Replace current lyrics?",
-                "Online lyrics were found. Replace the lyrics currently in the editor?",
+                "Use online lyrics?",
+                "Online lyrics were found. Replace and save the lyrics currently in the editor?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -83,9 +83,8 @@ class LyricsSyncDialog(QDialog):
                 return
 
         self.lyrics_edit.setPlainText(content)
-        self.online_status_label.setText(
-            "Online lyrics loaded." if not error else f"Online lyrics loaded. {error}"
-        )
+        self.synced_lyrics = content
+        self.accept()
 
     def _setup_ui(self):
         self.setWindowTitle("Re-sync Lyrics")
@@ -125,7 +124,11 @@ class LyricsSyncDialog(QDialog):
 
         controls = QHBoxLayout()
         self.import_button = QToolButton()
-        self.import_button.setIcon(QIcon(resource_path("assets/icons/lyrics.png")))
+        self.import_button.setIcon(
+            high_quality_icon(
+                resource_path("assets/icons/lyrics.png"), 22, 22
+            )
+        )
         self.import_button.setIconSize(QSize(22, 22))
         self.import_button.setToolTip("Upload lyrics file")
         self.import_button.setAccessibleName("Upload lyrics file")
@@ -142,18 +145,24 @@ class LyricsSyncDialog(QDialog):
         controls.addWidget(self.online_button)
 
         self.start_button = QPushButton("Start Sync")
-        self.start_button.setIcon(QIcon(resource_path("assets/icons/play.png")))
+        self.start_button.setIcon(
+            high_quality_icon(resource_path("assets/icons/play.png"), 20, 20)
+        )
         self.start_button.clicked.connect(self._start_sync)
         controls.addWidget(self.start_button)
 
         self.end_button = QPushButton("End Sync")
-        self.end_button.setIcon(QIcon(resource_path("assets/icons/stop.png")))
+        self.end_button.setIcon(
+            high_quality_icon(resource_path("assets/icons/stop.png"), 20, 20)
+        )
         self.end_button.clicked.connect(self._end_sync)
         self.end_button.setEnabled(False)
         controls.addWidget(self.end_button)
 
         self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setIcon(QIcon(resource_path("assets/icons/exit.png")))
+        self.cancel_button.setIcon(
+            high_quality_icon(resource_path("assets/icons/exit.png"), 20, 20)
+        )
         self.cancel_button.clicked.connect(self.reject)
         controls.addWidget(self.cancel_button)
         controls.addStretch()

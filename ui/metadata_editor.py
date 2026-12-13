@@ -17,6 +17,7 @@ from mutagen.mp4 import MP4
 
 from core.audio_engine import AudioEngine
 from core.lyrics_engine import LyricsEngine
+from core.utils import high_quality_icon, resource_path
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -112,7 +113,11 @@ class MainWindow(QMainWindow):
         self.header.addSeparator()
         
         self.header_volume_btn = QToolButton()
-        self.header_volume_btn.setIcon(QIcon("assets/icons/audio-volume-high.png"))
+        self.header_volume_btn.setIcon(
+            high_quality_icon(
+                resource_path("assets/icons/audio-volume-high.png"), 20, 20
+            )
+        )
         self.header_volume_btn.setText("Vol")
         self.header.addWidget(self.header_volume_btn)
         
@@ -127,13 +132,19 @@ class MainWindow(QMainWindow):
         
         self.view_lyrics_btn = QToolButton()
         self.view_lyrics_btn.setText("Lyrics")
-        self.view_lyrics_btn.setIcon(QIcon("assets/icons/view.png"))
+        self.view_lyrics_btn.setIcon(
+            high_quality_icon(resource_path("assets/icons/view.png"), 20, 20)
+        )
         self.view_lyrics_btn.clicked.connect(lambda: self.content_stack.setCurrentIndex(0))
         self.header.addWidget(self.view_lyrics_btn)
         
         self.view_info_btn = QToolButton()
         self.view_info_btn.setText("Info")
-        self.view_info_btn.setIcon(QIcon("assets/icons/configurations.png"))
+        self.view_info_btn.setIcon(
+            high_quality_icon(
+                resource_path("assets/icons/configurations.png"), 20, 20
+            )
+        )
         self.view_info_btn.clicked.connect(lambda: self.show_metadata_panel())
         self.header.addWidget(self.view_info_btn)
         
@@ -426,27 +437,47 @@ class MainWindow(QMainWindow):
         menubar = self.menuBar()
         
         media_menu = menubar.addMenu("Media")
-        open_action = QAction(QIcon("assets/icons/file.png"), "Open File...", media_menu)
+        open_action = QAction(
+            high_quality_icon(resource_path("assets/icons/file.png"), 20, 20),
+            "Open File...",
+            media_menu,
+        )
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.open_file)
         media_menu.addAction(open_action)
         media_menu.addSeparator()
-        quit_action = QAction(QIcon("assets/icons/exit.png"), "Quit", media_menu)
+        quit_action = QAction(
+            high_quality_icon(resource_path("assets/icons/exit.png"), 20, 20),
+            "Quit",
+            media_menu,
+        )
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         media_menu.addAction(quit_action)
         
         playback_menu = menubar.addMenu("Playback")
-        play_action = QAction(QIcon("assets/icons/play.png"), "Play/Pause", playback_menu)
+        play_action = QAction(
+            high_quality_icon(resource_path("assets/icons/play.png"), 20, 20),
+            "Play/Pause",
+            playback_menu,
+        )
         play_action.setShortcut("Space")
         play_action.triggered.connect(self.toggle_playback)
         playback_menu.addAction(play_action)
-        stop_action = QAction(QIcon("assets/icons/stop.png"), "Stop", playback_menu)
+        stop_action = QAction(
+            high_quality_icon(resource_path("assets/icons/stop.png"), 20, 20),
+            "Stop",
+            playback_menu,
+        )
         stop_action.triggered.connect(self.stop_playback)
         playback_menu.addAction(stop_action)
         
         view_menu = menubar.addMenu("View")
-        self.theme_action = QAction(QIcon("assets/icons/theme.png"), "Switch to Light Mode", view_menu)
+        self.theme_action = QAction(
+            high_quality_icon(resource_path("assets/icons/theme.png"), 20, 20),
+            "Switch to Light Mode",
+            view_menu,
+        )
         self.theme_action.setShortcut("Ctrl+T")
         self.theme_action.triggered.connect(self.toggle_theme)
         view_menu.addAction(self.theme_action)
@@ -458,7 +489,11 @@ class MainWindow(QMainWindow):
             font_menu.addAction(size_action)
         
         help_menu = menubar.addMenu("Help")
-        about_action = QAction(QIcon("assets/icons/about.png"), "About", help_menu)
+        about_action = QAction(
+            high_quality_icon(resource_path("assets/icons/about.png"), 20, 20),
+            "About",
+            help_menu,
+        )
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
     
@@ -877,20 +912,42 @@ class MainWindow(QMainWindow):
     def change_volume(self, value):
         self.audio.set_volume(value / 100)
         if value == 0:
-            self.header_volume_btn.setIcon(QIcon("assets/icons/audio-volume-muted.png"))
+            self.header_volume_btn.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/audio-volume-muted.png"), 20, 20
+                )
+            )
         elif value < 30:
-            self.header_volume_btn.setIcon(QIcon("assets/icons/audio-volume-low.png"))
+            self.header_volume_btn.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/audio-volume-low.png"), 20, 20
+                )
+            )
         elif value < 70:
-            self.header_volume_btn.setIcon(QIcon("assets/icons/audio-volume-medium.png"))
+            self.header_volume_btn.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/audio-volume-medium.png"), 20, 20
+                )
+            )
         else:
-            self.header_volume_btn.setIcon(QIcon("assets/icons/audio-volume-high.png"))
+            self.header_volume_btn.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/audio-volume-high.png"), 20, 20
+                )
+            )
     
     def change_font_size(self, size):
         font = QFont("Segoe UI", size, QFont.Weight.Bold)
         self.current_lyric_label.setFont(font)
     
     def show_about(self):
-        QMessageBox.about(self, "About", "Lyrics Player v2.0\n\nProfessional desktop lyrics display.")
+        from core.utils import get_app_version
+
+        QMessageBox.about(
+            self,
+            "About",
+            f"Nyimbo v{get_app_version()}\n\nDesktop lyrics player.",
+        )
     
     def update_playback(self):
         if not self.audio.is_playing:

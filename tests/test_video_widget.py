@@ -243,8 +243,44 @@ class VideoBehaviorTests(unittest.TestCase):
         widget.set_fullscreen(True)
 
         self.assertTrue(widget.controls_overlay.fullscreen_button.isHidden())
+        self.assertFalse(widget.controls_overlay.captions_button.isHidden())
         self.assertFalse(widget.controls_overlay.edit_lyrics_button.isHidden())
         self.assertFalse(widget.controls_overlay.popout_button.isHidden())
+
+    def test_captions_toggle_hides_and_restores_video_lyrics(self):
+        widget = VideoWidget()
+        main_window = QMainWindow()
+        main_window.setCentralWidget(widget)
+        widget.resize(640, 360)
+        main_window.show()
+        self.app.processEvents()
+
+        toggled = []
+        widget.captions_toggled.connect(toggled.append)
+        widget.update_lyrics("Visible line")
+        widget._sync_caption_overlay()
+        self.assertTrue(widget.is_captions_enabled())
+        self.assertTrue(widget.lyrics_overlay.isVisible())
+
+        widget.controls_overlay.captions_button.click()
+        self.app.processEvents()
+        self.assertFalse(widget.is_captions_enabled())
+        self.assertFalse(widget.lyrics_overlay.isVisible())
+        self.assertEqual(toggled, [False])
+
+        widget.update_lyrics("Updated line while hidden")
+        widget._sync_caption_overlay()
+        self.assertFalse(widget.lyrics_overlay.isVisible())
+
+        widget.controls_overlay.captions_button.click()
+        self.app.processEvents()
+        self.assertTrue(widget.is_captions_enabled())
+        self.assertTrue(widget.lyrics_overlay.isVisible())
+        self.assertEqual(
+            widget.lyrics_overlay.current_text, "Updated line while hidden"
+        )
+        self.assertEqual(toggled, [False, True])
+        main_window.close()
 
     def test_fullscreen_controls_reappear_on_movement_then_auto_hide(self):
         widget = VideoWidget()

@@ -216,6 +216,7 @@ class SyncEngine:
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         recognizer = KaldiRecognizer(model, 16000)
         recognizer.SetWords(True)

@@ -1,5 +1,10 @@
 import unittest
 import json
+import io
+import sys
+import subprocess
+import types
+from unittest.mock import patch
 
 from core.lyrics_engine import LyricsEngine
 from core.sync_engine import SyncEngine
@@ -115,6 +120,54 @@ class WordAlignmentTests(unittest.TestCase):
         )
 
         self.assertEqual(words[0]["confidence"], 0.91)
+
+    def test_ffmpeg_alignment_process_does_not_open_a_console(self):
+        class FakeRecognizer:
+            def __init__(self, _model, _sample_rate):
+                pass
+
+            def SetWords(self, _enabled):
+                pass
+
+            def AcceptWaveform(self, _chunk):
+                return False
+
+            def Result(self):
+                return '{"result":[]}'
+
+            def FinalResult(self):
+                return '{"result":[]}'
+
+        process = types.SimpleNamespace(
+            stdout=io.BytesIO(),
+            stderr=io.BytesIO(),
+            wait=lambda: 0,
+        )
+        fake_vosk = types.SimpleNamespace(KaldiRecognizer=FakeRecognizer)
+        fake_ffmpeg = types.SimpleNamespace(
+            get_ffmpeg_exe=lambda: "ffmpeg.exe"
+        )
+        no_console = 0x08000000
+
+        with patch.dict(
+            sys.modules,
+            {"vosk": fake_vosk, "imageio_ffmpeg": fake_ffmpeg},
+        ):
+            with patch(
+                "core.sync_engine.subprocess.Popen",
+                return_value=process,
+            ) as popen:
+                with patch.object(
+                    subprocess,
+                    "CREATE_NO_WINDOW",
+                    no_console,
+                    create=True,
+                ):
+                    self.sync_engine._transcribe_media(
+                        "track.mp3", object()
+                    )
+
+        self.assertEqual(popen.call_args.kwargs["creationflags"], no_console)
 
 if __name__ == "__main__":
     unittest.main()

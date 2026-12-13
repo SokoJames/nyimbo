@@ -8,14 +8,21 @@ from PyQt6.QtWidgets import (
     QLineEdit,
 )
 from PyQt6.QtCore import (
-    Qt, QSize, QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot,
+    Qt, QSize, QObject, QRunnable, QThreadPool, QTimer, pyqtSignal, pyqtSlot,
 )
-from PyQt6.QtGui import QFont, QIcon, QPixmap, QPainter, QImage, QPalette
-from core.utils import resource_path
+from PyQt6.QtGui import QColor, QFont, QIcon, QPixmap, QPainter, QImage, QPalette
+from core.utils import high_quality_cover_pixmap, high_quality_icon, resource_path
 from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, APIC
 from mutagen.flac import FLAC
 from mutagen.mp4 import MP4
+from core.media_library import (
+    MediaLibraryScanWorker,
+    detect_disc_number_from_path,
+    group_media_records,
+    read_media_record,
+    scan_media_roots,
+)
 
 
 class VideoThumbnailSignals(QObject):
@@ -30,6 +37,24 @@ class VideoThumbnailReceiver(QObject):
     @pyqtSlot(str, QImage)
     def receive(self, file_path, image):
         self._callback(file_path, image)
+
+
+class MediaLibraryScanReceiver(QObject):
+    def __init__(self, panel, parent=None):
+        super().__init__(parent)
+        self._panel = panel
+
+    @pyqtSlot(int)
+    def progress(self, count):
+        self._panel._on_library_scan_progress(count)
+
+    @pyqtSlot(object, int)
+    def completed(self, records, skipped_count):
+        self._panel._on_library_scan_completed(records, skipped_count)
+
+    @pyqtSlot(str)
+    def failed(self, error):
+        self._panel._on_library_scan_failed(error)
 
 
 class VideoThumbnailWorker(QRunnable):
@@ -63,13 +88,21 @@ class VideoThumbnailWorker(QRunnable):
                         continue
 
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    mean, deviation = cv2.meanStdDev(gray)
-                    score = float(deviation[0][0] + mean[0][0] * 0.2)
+                    mean = float(cv2.mean(gray)[0])
+                    sharpness = float(
+                        cv2.Laplacian(gray, cv2.CV_64F).var()
+                    )
+                    # Prefer in-focus frames while discounting very dark or
+                    # washed-out shots that can score highly from noise alone.
+                    exposure = max(0.25, 1.0 - abs(mean - 128.0) / 180.0)
+                    score = sharpness * exposure
                     if score <= best_score:
                         continue
 
                     height, width = frame.shape[:2]
-                    scale = min(320 / width, 240 / height, 1.0)
+                    # Retain enough source pixels for HiDPI list icons and
+                    # smooth resizing; the final display size is applied later.
+                    scale = min(960 / width, 720 / height, 1.0)
                     if scale < 1:
                         frame = cv2.resize(
                             frame,
@@ -96,39 +129,61 @@ class VideoThumbnailWorker(QRunnable):
 
 
 class AlbumDelegate(QStyledItemDelegate):
-    def __init__(self, type_role, album_role, parent=None):
+    def __init__(self, type_role, album_role, disc_info_role=None, parent=None, panel=None):
         super().__init__(parent)
         self.type_role = type_role
         self.album_role = album_role
+        self.disc_info_role = disc_info_role
+        self.panel = panel
         self.cover_cache = {}
 
-    def _cover_pixmap(self, cover_path):
-        cache_key = os.path.normcase(os.path.abspath(cover_path)) if cover_path else ""
+    def _cover_pixmap(self, cover_path, dpr: float = 1.0):
+        scale = round(max(1.0, float(dpr or 1.0)), 2)
+        norm_path = os.path.normcase(os.path.abspath(cover_path)) if cover_path else ""
+        cache_key = (norm_path, scale)
         if cache_key in self.cover_cache:
             return self.cover_cache[cache_key]
 
         pixmap = QPixmap()
         if cover_path and os.path.exists(cover_path):
-            pixmap = QPixmap(cover_path)
+            pixmap = high_quality_cover_pixmap(
+                cover_path, 72, 72, dpr=scale, crop_square=True
+            )
 
         if pixmap.isNull():
-            pixmap = QIcon(resource_path("assets/icons/folder-music.png")).pixmap(72, 72)
-        else:
-            pixmap = pixmap.scaled(
+            pixmap = high_quality_cover_pixmap(
+                resource_path("assets/icons/folder-music.png"),
                 72,
                 72,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
+                dpr=scale,
+                crop_square=False,
             )
-            x = max(0, (pixmap.width() - 72) // 2)
-            y = max(0, (pixmap.height() - 72) // 2)
-            pixmap = pixmap.copy(x, y, 72, 72)
 
         self.cover_cache[cache_key] = pixmap
         return pixmap
 
     def paint(self, painter, option, index):
         item_type = index.data(self.type_role)
+        if item_type == 'disc':
+            self._paint_disc_header(painter, option, index)
+            return
+        if item_type == 'song':
+            opt = QStyleOptionViewItem(option)
+            is_playing = bool(self.panel and self.panel._is_playing_index(index))
+            is_light = bool(self.panel and self.panel._is_light_theme())
+            if is_light:
+                black = QColor("#000000")
+                opt.palette.setColor(QPalette.ColorRole.HighlightedText, black)
+                if is_playing:
+                    opt.palette.setColor(QPalette.ColorRole.Text, black)
+            elif is_playing:
+                white = QColor("#ffffff")
+                opt.palette.setColor(QPalette.ColorRole.HighlightedText, white)
+                opt.palette.setColor(QPalette.ColorRole.Text, white)
+            if is_playing:
+                opt.font.setBold(True)
+            super().paint(painter, opt, index)
+            return
         if item_type != 'album':
             super().paint(painter, option, index)
             return
@@ -157,7 +212,8 @@ class AlbumDelegate(QStyledItemDelegate):
         cover_rect.setWidth(72)
         cover_rect.setHeight(72)
 
-        painter.drawPixmap(cover_rect, self._cover_pixmap(album.get('cover')))
+        dpr = option.widget.devicePixelRatioF() if option.widget else 1.0
+        painter.drawPixmap(cover_rect, self._cover_pixmap(album.get('cover'), dpr=dpr))
 
         text_rect = rect.adjusted(92, 18, -12, -14)
         palette = option.palette
@@ -170,28 +226,111 @@ class AlbumDelegate(QStyledItemDelegate):
         name = metrics.elidedText(album['name'], Qt.TextElideMode.ElideRight, text_rect.width())
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, name)
 
-        count = len(album['songs'])
-        song_word = "song" if count == 1 else "songs"
+        details = self.format_album_details(album)
         meta_font = QFont(option.font)
         meta_font.setPointSize(max(meta_font.pointSize() - 1, 9))
         painter.setFont(meta_font)
         painter.setPen(palette.placeholderText().color())
-        painter.drawText(text_rect.adjusted(0, 25, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, f"{count} {song_word}")
+        details = painter.fontMetrics().elidedText(
+            details, Qt.TextElideMode.ElideRight, text_rect.width()
+        )
+        painter.drawText(text_rect.adjusted(0, 25, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, details)
+
+        painter.restore()
+
+    @staticmethod
+    def format_album_details(album):
+        count = len(album["songs"])
+        song_word = "song" if count == 1 else "songs"
+        artist = (album.get("artist") or "").strip()
+        disc_count = album.get("disc_count", 1) or 1
+        count_text = (
+            f"{count} {song_word} · {disc_count} discs"
+            if disc_count > 1
+            else f"{count} {song_word}"
+        )
+        return f"{artist} · {count_text}" if artist else count_text
+
+    def _paint_disc_header(self, painter, option, index):
+        painter.save()
+        style = option.widget.style() if option.widget else None
+        if style:
+            style_option = QStyleOptionViewItem(option)
+            style_option.text = ""
+            style.drawControl(
+                style.ControlElement.CE_ItemViewItem,
+                style_option,
+                painter,
+                option.widget,
+            )
+
+        disc_info = (
+            index.data(self.disc_info_role)
+            if self.disc_info_role is not None
+            else None
+        ) or {}
+        disc_num = disc_info.get("disc_number", 1)
+        song_count = disc_info.get("song_count", 0)
+        expanded = disc_info.get("expanded", True)
+        chevron = "▾" if expanded else "▸"
+        label = index.data(Qt.ItemDataRole.DisplayRole) or f"Disk {disc_num}"
+
+        rect = option.rect.adjusted(10, 0, -12, 0)
+        palette = option.palette
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_light = bool(self.panel and self.panel._is_light_theme())
+        selected_color = (
+            QColor("#000000")
+            if is_light
+            else palette.highlightedText().color()
+        )
+        text_color = selected_color if selected else palette.text().color()
+        meta_color = (
+            selected_color
+            if selected
+            else palette.placeholderText().color()
+        )
+
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(text_color)
+        painter.drawText(
+            rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"{chevron}  {label}",
+        )
+
+        if song_count:
+            song_word = "song" if song_count == 1 else "songs"
+            count_font = QFont(option.font)
+            count_font.setPointSize(max(count_font.pointSize() - 1, 8))
+            painter.setFont(count_font)
+            painter.setPen(meta_color)
+            painter.drawText(
+                rect,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{song_count} {song_word}",
+            )
 
         painter.restore()
 
     def sizeHint(self, option, index):
-        if index.data(self.type_role) == 'album':
+        item_type = index.data(self.type_role)
+        if item_type == 'album':
             return QSize(0, 88)
-        if index.data(self.type_role) == 'song':
+        if item_type == 'disc':
+            return QSize(0, 34)
+        if item_type == 'song':
             return QSize(0, 38)
         return super().sizeHint(option, index)
 
 
 class MediaPreviewDelegate(QStyledItemDelegate):
-    def __init__(self, preview_size, parent=None):
+    def __init__(self, preview_size, parent=None, panel=None):
         super().__init__(parent)
         self.preview_size = preview_size
+        self.panel = panel
 
     def paint(self, painter, option, index):
         painter.save()
@@ -216,12 +355,25 @@ class MediaPreviewDelegate(QStyledItemDelegate):
             painter.drawPixmap(x, y, pixmap)
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        color_role = (
-            QPalette.ColorRole.HighlightedText if selected
-            else QPalette.ColorRole.Text
-        )
-        painter.setPen(option.palette.color(color_role))
-        painter.setFont(option.font)
+        is_playing = bool(self.panel and self.panel._is_playing_index(index))
+        is_light = bool(self.panel and self.panel._is_light_theme())
+        font = QFont(option.font)
+        if is_playing:
+            font.setBold(True)
+        if is_light:
+            pen_color = (
+                QColor("#000000")
+                if (selected or is_playing)
+                else option.palette.color(QPalette.ColorRole.Text)
+            )
+        elif is_playing:
+            pen_color = QColor("#ffffff")
+        elif selected:
+            pen_color = option.palette.color(QPalette.ColorRole.HighlightedText)
+        else:
+            pen_color = option.palette.color(QPalette.ColorRole.Text)
+        painter.setPen(pen_color)
+        painter.setFont(font)
         text_rect = rect.adjusted(
             self.preview_size.width() + 20, 0, -10, 0
         )
@@ -255,6 +407,8 @@ class PlaylistPanel:
     ALBUM_REF_ROLE = Qt.ItemDataRole.UserRole + 3
     TITLE_ROLE = Qt.ItemDataRole.UserRole + 4
     IS_VIDEO_ROLE = Qt.ItemDataRole.UserRole + 5
+    DISC_ROLE = Qt.ItemDataRole.UserRole + 6
+    DISC_INFO_ROLE = Qt.ItemDataRole.UserRole + 7
 
     def __init__(self, parent):
         self.parent = parent
@@ -266,18 +420,35 @@ class PlaylistPanel:
         self._renaming_item = None
         self._next_album_id = 0
         self._playing_path = None
+        self._pending_playing_path_reveal = False
+        self._programmatic_tab_change = False
         self._theme = None
         self._active_album_id = None
         self._play_order = []
+        self._play_order_paths = set()
         self._session_entries = []
+        self._session_path_keys = set()
+        self._known_media_paths = set()
+        self._media_records = {}
+        self._album_items = {}
+        self._library_scan_worker = None
+        self._scan_cancelled = False
+        self._library_scan_pool = QThreadPool(parent)
+        self._library_scan_pool.setMaxThreadCount(1)
+        self._library_scan_receiver = MediaLibraryScanReceiver(
+            self, parent
+        )
         self._video_thumbnail_cache = {}
         self._video_thumbnail_workers = {}
         self._thumbnail_pool = QThreadPool.globalInstance()
         self._thumbnail_receiver = VideoThumbnailReceiver(
             self._on_video_thumbnail_ready, parent
         )
-        self._video_placeholder_icon = QIcon(
-            resource_path("assets/icons/play.png")
+        self._video_placeholder_icon = high_quality_icon(
+            resource_path("assets/icons/play.png"),
+            64,
+            48,
+            dpr=self.frame.devicePixelRatioF(),
         )
         self._setup()
 
@@ -298,7 +469,14 @@ class PlaylistPanel:
         header_layout.addStretch()
 
         add_btn = QPushButton()
-        add_btn.setIcon(QIcon(resource_path("assets/icons/folder-music.png")))
+        add_btn.setIcon(
+            high_quality_icon(
+                resource_path("assets/icons/folder-music.png"),
+                18,
+                18,
+                dpr=self.frame.devicePixelRatioF(),
+            )
+        )
         add_btn.setIconSize(QSize(18, 18))
         add_btn.setFixedSize(28, 28)
         add_btn.setToolTip("Add an album folder or audio/video files")
@@ -330,7 +508,12 @@ class PlaylistPanel:
         self.pinned_header.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.pinned_header.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         self.pinned_header.setItemDelegate(
-            AlbumDelegate(self.TYPE_ROLE, self.ALBUM_ROLE, self.pinned_header)
+            AlbumDelegate(
+                self.TYPE_ROLE,
+                self.ALBUM_ROLE,
+                self.DISC_INFO_ROLE,
+                self.pinned_header,
+            )
         )
         self.pinned_header.itemDoubleClicked.connect(self._collapse_pinned_album)
         self.pinned_header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -341,7 +524,13 @@ class PlaylistPanel:
         self.list_widget.setObjectName("playlistWidget")
         self.list_widget.setIconSize(QSize(72, 72))
         self.list_widget.setItemDelegate(
-            AlbumDelegate(self.TYPE_ROLE, self.ALBUM_ROLE, self.list_widget)
+            AlbumDelegate(
+                self.TYPE_ROLE,
+                self.ALBUM_ROLE,
+                self.DISC_INFO_ROLE,
+                self.list_widget,
+                panel=self,
+            )
         )
         self._configure_list(self.list_widget)
         albums_layout.addWidget(self.pinned_header)
@@ -352,7 +541,7 @@ class PlaylistPanel:
         self.videos_list.setObjectName("playlistVideos")
         self.videos_list.setIconSize(QSize(64, 48))
         self.videos_list.setItemDelegate(
-            MediaPreviewDelegate(QSize(64, 48), self.videos_list)
+            MediaPreviewDelegate(QSize(64, 48), self.videos_list, panel=self)
         )
         self._configure_list(self.videos_list)
         self.tabs.addTab(self.videos_list, "Videos")
@@ -361,7 +550,7 @@ class PlaylistPanel:
         self.singles_list.setObjectName("playlistSingles")
         self.singles_list.setIconSize(QSize(56, 56))
         self.singles_list.setItemDelegate(
-            MediaPreviewDelegate(QSize(56, 56), self.singles_list)
+            MediaPreviewDelegate(QSize(56, 56), self.singles_list, panel=self)
         )
         self._configure_list(self.singles_list)
         self.tabs.addTab(self.singles_list, "Singles")
@@ -454,19 +643,32 @@ class PlaylistPanel:
             if file_path.lower().endswith('.mp3'):
                 if isinstance(audio, ID3) or (hasattr(audio, 'tags') and audio.tags):
                     tags = audio.tags if hasattr(audio, 'tags') else audio
-                    for tag in tags.values():
-                        if tag.FrameID == 'APIC':
-                            return tag.data
-            
+                    apics = [
+                        tag for tag in tags.values()
+                        if getattr(tag, 'FrameID', None) == 'APIC' and getattr(tag, 'data', None)
+                    ]
+                    if apics:
+                        apics.sort(
+                            key=lambda tag: (getattr(tag, 'type', 0) == 3, len(tag.data)),
+                            reverse=True,
+                        )
+                        return apics[0].data
+
             elif file_path.lower().endswith('.flac'):
                 if audio.pictures:
-                    return audio.pictures[0].data
-            
+                    pics = sorted(
+                        audio.pictures,
+                        key=lambda p: (getattr(p, 'type', 0) == 3, len(p.data)),
+                        reverse=True,
+                    )
+                    return pics[0].data
+
             elif file_path.lower().endswith(('.m4a', '.mp4')):
                 if hasattr(audio, 'tags') and audio.tags:
                     covr = audio.tags.get('covr', [])
                     if covr:
-                        return bytes(covr[0])
+                        best = max(covr, key=lambda item: len(bytes(item)))
+                        return bytes(best)
             
             elif file_path.lower().endswith('.ogg'):
                 if hasattr(audio, 'tags') and audio.tags:
@@ -507,6 +709,12 @@ class PlaylistPanel:
             cleaned = re.sub(r'\s*\(\d+p.*?\)', '', cleaned, flags=re.IGNORECASE).strip()
             cleaned = re.sub(r'\s*\(h\d+.*?\)', '', cleaned, flags=re.IGNORECASE).strip()
             return cleaned if cleaned else name_without_ext
+
+        record = self._media_records.get(
+            self._normalized_media_path(file_path)
+        )
+        if record and record.get("title"):
+            return record["title"]
         
         # For audio files, try metadata first
         try:
@@ -622,85 +830,320 @@ class PlaylistPanel:
             if file_paths and not self.parent.audio.file_path:
                 self.parent.load_audio(file_paths[0])
 
-    def add_item(self, file_path):
-        """Add a standalone song or video at the top level."""
-        display_title = self._get_display_title(file_path)
-        is_video = self._is_video_file(file_path)
+    def start_library_scan(self):
+        if self._scan_cancelled or self._library_scan_worker is not None:
+            return
+        worker = MediaLibraryScanWorker()
+        worker.signals.progress.connect(
+            self._library_scan_receiver.progress
+        )
+        worker.signals.completed.connect(
+            self._library_scan_receiver.completed
+        )
+        worker.signals.failed.connect(
+            self._library_scan_receiver.failed
+        )
+        self._library_scan_worker = worker
+        self.parent.statusBar().showMessage(
+            "Scanning fixed local drives for music and videos..."
+        )
+        self._library_scan_pool.start(worker)
+
+    def cancel_library_scan(self):
+        self._scan_cancelled = True
+        if self._library_scan_worker is not None:
+            self._library_scan_worker.cancel()
+        self._library_scan_pool.clear()
+
+    def _on_library_scan_progress(self, count):
+        self.parent.statusBar().showMessage(
+            f"Scanning local drives... found {count} media files"
+        )
+
+    def _on_library_scan_completed(self, records, skipped_count):
+        self._library_scan_worker = None
+        self.add_library_records(records, notify=False)
+        if self._pending_playing_path_reveal and self._playing_path:
+            self.set_playing_path(self._playing_path)
+        self.parent.on_playlist_changed()
+        message = f"Library scan complete: {len(records)} media files found."
+        if skipped_count:
+            message += f" {skipped_count} inaccessible folders were skipped."
+        self.parent.statusBar().showMessage(message, 15000)
+
+    def _on_library_scan_failed(self, error):
+        self._library_scan_worker = None
+        self.parent.statusBar().showMessage(
+            f"Library scan failed: {error}", 15000
+        )
+
+    def add_item(self, file_path, select_tab=True):
+        """Add a media file, grouping tagged songs into their album."""
+        self.add_library_records(
+            [read_media_record(file_path)],
+            session_paths=[file_path],
+            select_tab=select_tab,
+            load_covers=True,
+            create_video_thumbnails=True,
+        )
+
+    def add_album(self, folder_path, select_tab=True, load_first_audio=None):
+        """Add a folder's media, grouping albums from embedded tags."""
+        records, skipped = scan_media_roots([folder_path])
+        if not records:
+            if skipped:
+                self.parent.statusBar().showMessage(
+                    f"Could not read media under {folder_path}.", 10000
+                )
+            return
+        if load_first_audio is None:
+            load_first_audio = not self.parent.audio.file_path
+        self.add_library_records(
+            records,
+            session_paths=[record["path"] for record in records],
+            select_tab=select_tab,
+            load_first_audio=load_first_audio,
+            load_covers=True,
+            create_video_thumbnails=True,
+        )
+
+    @staticmethod
+    def _normalized_media_path(file_path):
+        return os.path.normcase(os.path.abspath(file_path))
+
+    def _remember_session_path(self, path):
+        key = self._normalized_media_path(path)
+        if key not in self._session_path_keys:
+            self._session_path_keys.add(key)
+            self._session_entries.append(path)
+
+    def _forget_session_path(self, path):
+        key = self._normalized_media_path(path)
+        self._session_entries = [
+            entry
+            for entry in self._session_entries
+            if self._normalized_media_path(entry) != key
+        ]
+        self._session_path_keys.discard(key)
+
+    def _remember_playable_path(self, path):
+        key = self._normalized_media_path(path)
+        if key not in self._play_order_paths:
+            self._play_order_paths.add(key)
+            self._play_order.append(path)
+
+    def add_library_records(
+        self,
+        records,
+        session_paths=None,
+        select_tab=False,
+        load_first_audio=False,
+        load_covers=False,
+        create_video_thumbnails=False,
+        notify=True,
+    ):
+        records = [dict(record) for record in records]
+        for record in records:
+            record["path"] = os.path.abspath(record["path"])
+            self._media_records[
+                self._normalized_media_path(record["path"])
+            ] = record
+
+        albums, singles, videos = group_media_records(records)
+        added_paths = []
+        for album_group in albums:
+            added_paths.extend(
+                self._add_album_group(album_group, load_covers)
+            )
+        for record in singles + videos:
+            if self._add_media_item(record, create_video_thumbnails):
+                added_paths.append(record["path"])
+
+        for path in session_paths or ():
+            self._remember_session_path(path)
+
+        if select_tab:
+            if videos and not albums and not singles:
+                self._set_current_tab(self.videos_list)
+            elif singles and not albums:
+                self._set_current_tab(self.singles_list)
+            elif albums:
+                self._set_current_tab(self.albums_page)
+            elif videos:
+                self._set_current_tab(self.videos_list)
+
+        if load_first_audio and not self.parent.audio.file_path:
+            first_audio = next(
+                (record["path"] for record in records
+                 if not record.get("is_video")),
+                None,
+            )
+            if first_audio:
+                self.parent.load_audio(first_audio)
+
+        if notify and added_paths:
+            self.parent.on_playlist_changed()
+        return len(added_paths)
+
+    def _add_album_group(self, album_group, load_cover):
+        key = (
+            album_group["artist"].casefold(),
+            album_group["name"].casefold(),
+        )
+        item = self._album_items.get(key)
+        added_records = []
+        for record in album_group["songs"]:
+            path = record["path"]
+            path_key = self._normalized_media_path(path)
+            if path_key in self._known_media_paths:
+                continue
+            self._known_media_paths.add(path_key)
+            self._remember_playable_path(path)
+            added_records.append(record)
+
+        if not added_records:
+            return []
+
+        if item is None:
+            first_path = added_records[0]["path"]
+            song_dir = os.path.dirname(first_path)
+            cover_path = self._find_cover_image(song_dir)
+            if not cover_path and detect_disc_number_from_path(first_path) > 0:
+                cover_path = self._find_cover_image(os.path.dirname(song_dir))
+            if not cover_path and load_cover:
+                cover_data = self._get_cover_from_metadata(first_path)
+                if cover_data:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(
+                        delete=False, suffix=".jpg"
+                    ) as cover_file:
+                        cover_file.write(cover_data)
+                        cover_path = cover_file.name
+
+            self._next_album_id += 1
+            album = {
+                "id": self._next_album_id,
+                "name": album_group["name"],
+                "artist": album_group["artist"],
+                "group_key": key,
+                "path": os.path.dirname(first_path),
+                "cover": cover_path,
+                "songs": [],
+                "expanded": False,
+                "expanded_discs": {},
+            }
+            item = QListWidgetItem()
+            item.setData(self.TYPE_ROLE, "album")
+            item.setData(self.ALBUM_ROLE, album)
+            item.setIcon(self._make_cover_icon(cover_path))
+            self.list_widget.addItem(item)
+            self._album_items[key] = item
+        else:
+            album = item.data(self.ALBUM_ROLE)
+
+        was_expanded = bool(album.get("expanded"))
+        if was_expanded:
+            self._collapse_album(item)
+        album["songs"].extend(record["path"] for record in added_records)
+        album["songs"].sort(
+            key=lambda path: (
+                self._media_records[
+                    self._normalized_media_path(path)
+                ].get("disc_number", 0) or 0,
+                self._media_records[
+                    self._normalized_media_path(path)
+                ].get("track_number", 0) or 0,
+                self._get_display_title(path).casefold(),
+                path.casefold(),
+            )
+        )
+        self._recompute_album_disc_count(album)
+        self._sync_album_play_order(album)
+        item.setData(self.ALBUM_ROLE, album)
+        self._update_album_item_text(item)
+        if was_expanded:
+            self._expand_album(item)
+        self._apply_active_album_filter()
+        return [record["path"] for record in added_records]
+
+    def _recompute_album_disc_count(self, album):
+        disc_numbers = {
+            self._media_records.get(
+                self._normalized_media_path(path), {}
+            ).get("disc_number", 0) or 0
+            for path in album["songs"]
+        }
+        non_zero_discs = {d for d in disc_numbers if d > 0}
+        album["disc_count"] = (
+            len(non_zero_discs)
+            if len(non_zero_discs) > 1 or (non_zero_discs and max(non_zero_discs) > 1)
+            else 1
+        )
+        return album["disc_count"]
+
+    def _sync_album_play_order(self, album):
+        album_song_keys = {
+            self._normalized_media_path(path) for path in album["songs"]
+        }
+        if not album_song_keys:
+            return
+        first_idx = next(
+            (
+                index
+                for index, path in enumerate(self._play_order)
+                if self._normalized_media_path(path) in album_song_keys
+            ),
+            len(self._play_order),
+        )
+        remaining = [
+            path
+            for path in self._play_order
+            if self._normalized_media_path(path) not in album_song_keys
+        ]
+        self._play_order = (
+            remaining[:first_idx] + list(album["songs"]) + remaining[first_idx:]
+        )
+        self._play_order_paths = {
+            self._normalized_media_path(path) for path in self._play_order
+        }
+
+    def _add_media_item(self, record, create_video_thumbnail):
+        path = record["path"]
+        path_key = self._normalized_media_path(path)
+        if path_key in self._known_media_paths:
+            return False
+        self._known_media_paths.add(path_key)
+        self._remember_playable_path(path)
+
+        is_video = bool(record.get("is_video"))
         target = self.videos_list if is_video else self.singles_list
+        display_title = (
+            self._get_display_title(path)
+            if is_video
+            else record.get("title")
+            or os.path.splitext(os.path.basename(path))[0]
+        )
         item = QListWidgetItem(display_title)
-        item.setData(self.TYPE_ROLE, 'single')
-        item.setData(self.PATH_ROLE, file_path)
+        item.setData(self.TYPE_ROLE, "single")
+        item.setData(self.PATH_ROLE, path)
         item.setData(self.TITLE_ROLE, display_title)
         item.setData(self.IS_VIDEO_ROLE, is_video)
         item.setSizeHint(QSize(0, 64))
-        item.setIcon(self._media_preview_icon(file_path, is_video))
+        if is_video and create_video_thumbnail:
+            item.setIcon(self._media_preview_icon(path, True))
+        elif is_video:
+            item.setIcon(self._video_placeholder_icon)
+        else:
+            item.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/song.png"),
+                    64,
+                    48,
+                    dpr=self.videos_list.devicePixelRatioF(),
+                )
+            )
         target.addItem(item)
-        self.tabs.setCurrentWidget(target)
-        self._play_order.append(file_path)
-        self._session_entries.append(file_path)
-        self.parent.on_playlist_changed()
-
-    def add_album(self, folder_path):
-        """Add a folder as an album with metadata-aware naming and cover art."""
-        audio_files = []
-        try:
-            for root, dirs, files in os.walk(folder_path):
-                for f in sorted(files):
-                    if f.lower().endswith(self.AUDIO_EXTENSIONS):
-                        audio_files.append(os.path.join(root, f))
-        except PermissionError:
-            return
-
-        if not audio_files:
-            return
-
-        # Get album name from metadata of first song, fallback to folder name
-        album_name = self._get_album_name_from_metadata(audio_files[0])
-        if not album_name:
-            album_name = os.path.basename(os.path.normpath(folder_path))
-
-        # Get cover art: first try folder images, then song metadata
-        cover_path = self._find_cover_image(folder_path)
-        cover_data = None
-        
-        if not cover_path:
-            # Try to get cover from first non-video song's metadata
-            for song in audio_files:
-                if not self._is_video_file(song):
-                    cover_data = self._get_cover_from_metadata(song)
-                    if cover_data:
-                        import tempfile
-                        temp_cover = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
-                        temp_cover.write(cover_data)
-                        temp_cover.close()
-                        cover_path = temp_cover.name
-                        break
-
-        self._next_album_id += 1
-        album = {
-            'id': self._next_album_id,
-            'name': album_name,
-            'path': folder_path,
-            'cover': cover_path,
-            'songs': audio_files,
-            'expanded': False,
-        }
-
-        item = QListWidgetItem()
-        item.setData(self.TYPE_ROLE, 'album')
-        item.setData(self.ALBUM_ROLE, album)
-        item.setIcon(self._make_cover_icon(cover_path))
-        self.list_widget.addItem(item)
-        self.tabs.setCurrentIndex(0)
-        self._update_album_item_text(item)
-        self._apply_active_album_filter()
-        self._play_order.extend(audio_files)
-        self._session_entries.append(folder_path)
-
-        if not self.parent.audio.file_path:
-            self.parent.load_audio(audio_files[0])
-
-        self.parent.on_playlist_changed()
+        return True
 
     def _media_preview_icon(self, file_path, is_video):
         if is_video:
@@ -714,26 +1157,19 @@ class PlaylistPanel:
                 self._thumbnail_pool.start(worker)
             return self._video_placeholder_icon
 
-        pixmap = QPixmap()
+        dpr = self.singles_list.devicePixelRatioF() if hasattr(self, "singles_list") else 1.0
         cover_data = self._get_cover_from_metadata(file_path)
         if cover_data:
-            pixmap.loadFromData(cover_data)
-        icon_size = QSize(56, 56)
+            pixmap = high_quality_cover_pixmap(
+                cover_data, 56, 56, dpr=dpr, crop_square=True
+            )
+            if not pixmap.isNull():
+                return QIcon(pixmap)
 
-        if pixmap.isNull():
-            fallback = "assets/icons/song.png"
-            return QIcon(resource_path(fallback))
-
-        scaled = pixmap.scaled(
-            icon_size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
+        return high_quality_icon(
+            resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
         )
-        x = max(0, (scaled.width() - icon_size.width()) // 2)
-        y = max(0, (scaled.height() - icon_size.height()) // 2)
-        return QIcon(scaled.copy(x, y, icon_size.width(), icon_size.height()))
 
-    @pyqtSlot(str, QImage)
     def _on_video_thumbnail_ready(self, file_path, image):
         key = os.path.normcase(os.path.abspath(file_path))
         self._video_thumbnail_workers.pop(key, None)
@@ -741,7 +1177,12 @@ class PlaylistPanel:
             self._video_thumbnail_cache[key] = self._video_placeholder_icon
             return
 
-        icon_size = QSize(64, 48)
+        logical_icon_size = QSize(64, 48)
+        dpr = max(1.0, self.videos_list.devicePixelRatioF())
+        icon_size = QSize(
+            round(logical_icon_size.width() * dpr),
+            round(logical_icon_size.height() * dpr),
+        )
         pixmap = QPixmap.fromImage(image).scaled(
             icon_size,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -749,7 +1190,9 @@ class PlaylistPanel:
         )
         x = max(0, (pixmap.width() - icon_size.width()) // 2)
         y = max(0, (pixmap.height() - icon_size.height()) // 2)
-        icon = QIcon(pixmap.copy(x, y, icon_size.width(), icon_size.height()))
+        pixmap = pixmap.copy(x, y, icon_size.width(), icon_size.height())
+        pixmap.setDevicePixelRatio(dpr)
+        icon = QIcon(pixmap)
         self._video_thumbnail_cache[key] = icon
 
         for row in range(self.videos_list.count()):
@@ -780,21 +1223,19 @@ class PlaylistPanel:
     def _make_cover_icon(self, cover_path):
         """Create a high-quality 72 px cover icon."""
         if cover_path and os.path.exists(cover_path):
-            try:
-                pixmap = QPixmap(cover_path)
-                if not pixmap.isNull():
-                    pixmap = pixmap.scaled(
-                        72,
-                        72,
-                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                        Qt.TransformationMode.SmoothTransformation
-                    )
-                    x = max(0, (pixmap.width() - 72) // 2)
-                    y = max(0, (pixmap.height() - 72) // 2)
-                    return QIcon(pixmap.copy(x, y, 72, 72))
-            except Exception:
-                pass
-        return QIcon(resource_path("assets/icons/folder-music.png"))
+            dpr = (
+                self.list_widget.devicePixelRatioF()
+                if hasattr(self, "list_widget")
+                else 1.0
+            )
+            pixmap = high_quality_cover_pixmap(
+                cover_path, 72, 72, dpr=dpr, crop_square=True
+            )
+            if not pixmap.isNull():
+                return QIcon(pixmap)
+        return high_quality_icon(
+            resource_path("assets/icons/folder-music.png"), 72, 72
+        )
 
     # ---------- expand / collapse ----------
 
@@ -802,6 +1243,8 @@ class PlaylistPanel:
         item_type = item.data(self.TYPE_ROLE)
         if item_type == 'album':
             self._toggle_album(item)
+        elif item_type == 'disc':
+            self._toggle_disc(item)
         else:
             self.parent.playlist_item_clicked(item)
 
@@ -814,6 +1257,78 @@ class PlaylistPanel:
         else:
             self._expand_album(item)
 
+    def _toggle_disc(self, disc_item):
+        album_id = disc_item.data(self.ALBUM_REF_ROLE)
+        disc_num = disc_item.data(self.DISC_ROLE)
+        album_item = self._find_album_header(album_id)
+        if not album_item or not disc_num:
+            return
+        album = album_item.data(self.ALBUM_ROLE)
+        if not album:
+            return
+        expanded_discs = album.setdefault("expanded_discs", {})
+        new_state = not expanded_discs.get(disc_num, True)
+        self._set_disc_expanded(album_item, disc_num, new_state)
+
+    def _set_disc_expanded(self, album_item, disc_num, expanded):
+        album = album_item.data(self.ALBUM_ROLE)
+        if not album or not disc_num:
+            return
+        expanded_discs = album.setdefault("expanded_discs", {})
+        expanded_discs[disc_num] = bool(expanded)
+        album_item.setData(self.ALBUM_ROLE, album)
+        for row in range(self.list_widget.count()):
+            candidate = self.list_widget.item(row)
+            if (
+                candidate.data(self.TYPE_ROLE) == 'disc'
+                and candidate.data(self.ALBUM_REF_ROLE) == album['id']
+                and candidate.data(self.DISC_ROLE) == disc_num
+            ):
+                info = dict(candidate.data(self.DISC_INFO_ROLE) or {})
+                info["expanded"] = bool(expanded)
+                candidate.setData(self.DISC_INFO_ROLE, info)
+                candidate.setToolTip(
+                    "Double-click to minimize"
+                    if expanded
+                    else "Double-click to expand"
+                )
+                break
+        self._apply_active_album_filter()
+
+    def _build_album_song_item(self, album_id, song_path, index_in_group, disc_num):
+        display_title = self._get_display_title(song_path)
+        is_video = self._is_video_file(song_path)
+        record = self._media_records.get(
+            self._normalized_media_path(song_path), {}
+        )
+        track_num = record.get("track_number", 0) or 0
+
+        if is_video:
+            prefix = "VIDEO  "
+        else:
+            num_str = (
+                f"{track_num:02d}"
+                if track_num > 0
+                else f"{index_in_group + 1:02d}"
+            )
+            prefix = f"{num_str}  "
+
+        song_item = QListWidgetItem(prefix + display_title)
+        song_item.setData(self.TYPE_ROLE, 'song')
+        song_item.setData(self.PATH_ROLE, song_path)
+        song_item.setData(self.ALBUM_REF_ROLE, album_id)
+        song_item.setData(self.DISC_ROLE, disc_num)
+        song_item.setData(self.TITLE_ROLE, display_title)
+        song_item.setData(self.IS_VIDEO_ROLE, is_video)
+        song_item.setSizeHint(QSize(0, 38))
+        if is_video:
+            song_item.setIcon(
+                high_quality_icon(
+                    resource_path("assets/icons/video.png"), 64, 48
+                )
+            )
+        return song_item
+
     def _expand_album(self, item):
         album = item.data(self.ALBUM_ROLE)
         if not album or album['expanded']:
@@ -824,24 +1339,64 @@ class PlaylistPanel:
                 self._collapse_album(active_item)
 
         row = self.list_widget.row(item)
+        disc_count = album.get("disc_count", 1) or 1
+        show_disc_headers = disc_count > 1
+        expanded_discs = album.setdefault("expanded_discs", {})
+        insert_offset = 1
 
-        for i, song_path in enumerate(album['songs']):
-            display_title = self._get_display_title(song_path)
-            is_video = self._is_video_file(song_path)
-            
-            prefix = "VIDEO  " if is_video else f"{i + 1:02d}  "
-            song_item = QListWidgetItem(prefix + display_title)
-            song_item.setData(self.TYPE_ROLE, 'song')
-            song_item.setData(self.PATH_ROLE, song_path)
-            song_item.setData(self.ALBUM_REF_ROLE, album['id'])
-            song_item.setData(self.TITLE_ROLE, display_title)
-            song_item.setData(self.IS_VIDEO_ROLE, is_video)
-            song_item.setSizeHint(QSize(0, 38))
-            
-            if is_video:
-                song_item.setIcon(QIcon(resource_path("assets/icons/video.png")))
-                
-            self.list_widget.insertItem(row + 1 + i, song_item)
+        if show_disc_headers:
+            disc_groups = []
+            for song_path in album['songs']:
+                record = self._media_records.get(
+                    self._normalized_media_path(song_path), {}
+                )
+                disc_num = record.get("disc_number", 0) or 0
+                if not disc_groups or disc_groups[-1][0] != disc_num:
+                    disc_groups.append((disc_num, []))
+                disc_groups[-1][1].append(song_path)
+
+            for disc_num, disc_songs in disc_groups:
+                if disc_num > 0:
+                    is_disc_expanded = expanded_discs.setdefault(disc_num, True)
+                    disc_item = QListWidgetItem(f"Disk {disc_num}")
+                    disc_item.setData(self.TYPE_ROLE, 'disc')
+                    disc_item.setData(self.ALBUM_REF_ROLE, album['id'])
+                    disc_item.setData(self.DISC_ROLE, disc_num)
+                    disc_item.setData(self.TITLE_ROLE, f"Disk {disc_num}")
+                    disc_item.setData(
+                        self.DISC_INFO_ROLE,
+                        {
+                            "disc_number": disc_num,
+                            "song_count": len(disc_songs),
+                            "expanded": is_disc_expanded,
+                        },
+                    )
+                    disc_item.setToolTip(
+                        "Double-click to minimize"
+                        if is_disc_expanded
+                        else "Double-click to expand"
+                    )
+                    disc_item.setSizeHint(QSize(0, 34))
+                    self.list_widget.insertItem(row + insert_offset, disc_item)
+                    insert_offset += 1
+
+                for idx_in_disc, song_path in enumerate(disc_songs):
+                    song_item = self._build_album_song_item(
+                        album['id'], song_path, idx_in_disc, disc_num
+                    )
+                    self.list_widget.insertItem(row + insert_offset, song_item)
+                    insert_offset += 1
+        else:
+            for i, song_path in enumerate(album['songs']):
+                record = self._media_records.get(
+                    self._normalized_media_path(song_path), {}
+                )
+                disc_num = record.get("disc_number", 0) or 0
+                song_item = self._build_album_song_item(
+                    album['id'], song_path, i, disc_num
+                )
+                self.list_widget.insertItem(row + insert_offset, song_item)
+                insert_offset += 1
 
         album['expanded'] = True
         item.setData(self.ALBUM_ROLE, album)
@@ -849,11 +1404,21 @@ class PlaylistPanel:
         self.list_widget.setRowHidden(row, True)
         self._update_album_item_text(item)
         self._update_pinned_header(album)
+        if self._playing_path and self._playing_path in album['songs'] and show_disc_headers:
+            playing_record = self._media_records.get(
+                self._normalized_media_path(self._playing_path), {}
+            )
+            playing_disc = playing_record.get("disc_number", 0) or 0
+            if playing_disc > 0 and not expanded_discs.get(playing_disc, True):
+                self._set_disc_expanded(item, playing_disc, True)
         self._apply_active_album_filter()
         if self._playing_path in album['songs']:
-            for song_row in range(row + 1, row + 1 + len(album['songs'])):
+            for song_row in range(row + 1, row + insert_offset):
                 song_item = self.list_widget.item(song_row)
-                if song_item.data(self.PATH_ROLE) == self._playing_path:
+                if (
+                    song_item.data(self.TYPE_ROLE) == 'song'
+                    and song_item.data(self.PATH_ROLE) == self._playing_path
+                ):
                     self.list_widget.setCurrentItem(song_item)
                     self.list_widget.scrollToItem(song_item)
                     break
@@ -864,7 +1429,10 @@ class PlaylistPanel:
             return
         was_playing_from_album = self._playing_path in album['songs']
         row = self.list_widget.row(item)
-        for _ in range(len(album['songs'])):
+        while row + 1 < self.list_widget.count():
+            child = self.list_widget.item(row + 1)
+            if child.data(self.ALBUM_REF_ROLE) != album['id']:
+                break
             self.list_widget.takeItem(row + 1)
 
         album['expanded'] = False
@@ -878,13 +1446,59 @@ class PlaylistPanel:
         if was_playing_from_album:
             self.list_widget.setCurrentItem(item)
 
+    def _set_current_tab(self, widget_or_index):
+        self._programmatic_tab_change = True
+        try:
+            if isinstance(widget_or_index, int):
+                self.tabs.setCurrentIndex(widget_or_index)
+            else:
+                self.tabs.setCurrentWidget(widget_or_index)
+        finally:
+            self._programmatic_tab_change = False
+
+    def _is_light_theme(self):
+        if isinstance(self._theme, dict) and "bg" in self._theme:
+            return QColor(self._theme["bg"]).lightness() > 128
+        if hasattr(self.parent, "dark_mode"):
+            return not bool(self.parent.dark_mode)
+        return True
+
+    def _is_playing_index(self, index):
+        if not self._playing_path:
+            return False
+        candidate = index.data(self.PATH_ROLE)
+        if not candidate:
+            return False
+        return (
+            candidate == self._playing_path
+            or self._normalized_media_path(candidate)
+            == self._normalized_media_path(self._playing_path)
+        )
+
     def set_playing_path(self, file_path):
         """Select and reveal the playlist row for the currently playing file."""
         self._playing_path = file_path
+        for list_widget in (self.list_widget, self.videos_list, self.singles_list):
+            list_widget.viewport().update()
+
+        target_key = (
+            self._normalized_media_path(file_path) if file_path else None
+        )
+
+        def matches_path(candidate):
+            if not candidate or not file_path:
+                return False
+            return (
+                candidate == file_path
+                or self._normalized_media_path(candidate) == target_key
+            )
+
         if self._active_album_id is not None:
             active_item = self._find_album_header(self._active_album_id)
             active_album = active_item.data(self.ALBUM_ROLE) if active_item else None
-            if not active_album or file_path not in active_album['songs']:
+            if not active_album or not any(
+                matches_path(path) for path in active_album['songs']
+            ):
                 if active_item:
                     self._collapse_album(active_item)
 
@@ -894,36 +1508,69 @@ class PlaylistPanel:
         ):
             for row in range(list_widget.count()):
                 item = list_widget.item(row)
-                if item.data(self.PATH_ROLE) == file_path:
-                    self.tabs.setCurrentIndex(tab_index)
+                if matches_path(item.data(self.PATH_ROLE)):
+                    self._pending_playing_path_reveal = False
+                    self._set_current_tab(tab_index)
                     list_widget.setCurrentItem(item)
                     list_widget.scrollToItem(item)
-                    return
+                    return True
 
         for row in range(self.list_widget.count()):
             item = self.list_widget.item(row)
             item_type = item.data(self.TYPE_ROLE)
             if item_type == 'song':
-                if item.data(self.PATH_ROLE) == file_path:
-                    self.tabs.setCurrentIndex(0)
+                if matches_path(item.data(self.PATH_ROLE)):
+                    self._pending_playing_path_reveal = False
+                    self._set_current_tab(0)
+                    album_id = item.data(self.ALBUM_REF_ROLE)
+                    disc_num = item.data(self.DISC_ROLE) or 0
+                    if album_id is not None and disc_num > 0:
+                        album_item = self._find_album_header(album_id)
+                        album = (
+                            album_item.data(self.ALBUM_ROLE)
+                            if album_item
+                            else None
+                        )
+                        if (
+                            album
+                            and (album.get("disc_count", 1) or 1) > 1
+                            and not album.get("expanded_discs", {}).get(
+                                disc_num, True
+                            )
+                        ):
+                            self._set_disc_expanded(album_item, disc_num, True)
                     self.list_widget.setCurrentItem(item)
                     self.list_widget.scrollToItem(item)
-                    return
+                    return True
             elif item_type == 'album':
                 album = item.data(self.ALBUM_ROLE)
-                if album and file_path in album['songs']:
-                    self.tabs.setCurrentIndex(0)
+                if album and any(matches_path(path) for path in album['songs']):
+                    self._pending_playing_path_reveal = False
+                    self._set_current_tab(0)
                     if not album['expanded']:
                         self._expand_album(item)
+                    album = item.data(self.ALBUM_ROLE)
                     for song_row in range(row + 1, self.list_widget.count()):
                         song_item = self.list_widget.item(song_row)
                         if (
-                            song_item.data(self.ALBUM_REF_ROLE) == album['id']
-                            and song_item.data(self.PATH_ROLE) == file_path
+                            song_item.data(self.TYPE_ROLE) == 'song'
+                            and song_item.data(self.ALBUM_REF_ROLE) == album['id']
+                            and matches_path(song_item.data(self.PATH_ROLE))
                         ):
+                            disc_num = song_item.data(self.DISC_ROLE) or 0
+                            if (
+                                (album.get("disc_count", 1) or 1) > 1
+                                and disc_num > 0
+                                and not album.get("expanded_discs", {}).get(
+                                    disc_num, True
+                                )
+                            ):
+                                self._set_disc_expanded(item, disc_num, True)
                             self.list_widget.setCurrentItem(song_item)
                             self.list_widget.scrollToItem(song_item)
-                            return
+                            return True
+        self._pending_playing_path_reveal = bool(file_path)
+        return False
 
     def get_playable_paths(self):
         return list(self._play_order)
@@ -932,6 +1579,8 @@ class PlaylistPanel:
         return list(self._session_entries)
 
     def _on_tab_changed(self, tab_index):
+        if not self._programmatic_tab_change:
+            self._pending_playing_path_reveal = False
         self.pinned_header.setVisible(
             tab_index == 0 and self._active_album_id is not None
         )
@@ -940,9 +1589,8 @@ class PlaylistPanel:
         album = item.data(self.ALBUM_ROLE)
         if not album:
             return
-        count = len(album['songs'])
-        song_word = "song" if count == 1 else "songs"
-        item.setText(f"{album['name']} - {count} {song_word}")
+        details = AlbumDelegate.format_album_details(album)
+        item.setText(f"{album['name']} · {details}")
         item.setSizeHint(QSize(0, 88))
         if self._active_album_id == album['id']:
             self._update_pinned_header(album)
@@ -960,23 +1608,53 @@ class PlaylistPanel:
 
     def _apply_active_album_filter(self):
         query = self.search_input.text().strip().casefold()
+        active_album = None
+        if self._active_album_id is not None:
+            active_item = self._find_album_header(self._active_album_id)
+            active_album = active_item.data(self.ALBUM_ROLE) if active_item else None
+
+        matching_discs = set()
+        if query and active_album is not None:
+            for row in range(self.list_widget.count()):
+                item = self.list_widget.item(row)
+                if (
+                    item.data(self.TYPE_ROLE) == 'song'
+                    and item.data(self.ALBUM_REF_ROLE) == self._active_album_id
+                ):
+                    title = item.data(self.TITLE_ROLE) or item.text()
+                    if query in str(title).casefold():
+                        matching_discs.add(item.data(self.DISC_ROLE) or 0)
+
         for row in range(self.list_widget.count()):
             item = self.list_widget.item(row)
             item_type = item.data(self.TYPE_ROLE)
             album = item.data(self.ALBUM_ROLE)
             if item_type == 'song':
+                album_id = item.data(self.ALBUM_REF_ROLE)
+                disc_num = item.data(self.DISC_ROLE) or 0
                 visible = (
                     self._active_album_id is None
-                    or item.data(self.ALBUM_REF_ROLE) == self._active_album_id
+                    or album_id == self._active_album_id
                 )
                 title = item.data(self.TITLE_ROLE) or item.text()
+                if query:
+                    visible = visible and (query in str(title).casefold())
+                elif visible and active_album and disc_num > 0:
+                    expanded_discs = active_album.get("expanded_discs", {})
+                    visible = expanded_discs.get(disc_num, True)
+            elif item_type == 'disc':
+                album_id = item.data(self.ALBUM_REF_ROLE)
+                disc_num = item.data(self.DISC_ROLE) or 0
+                visible = (
+                    self._active_album_id is None
+                    or album_id == self._active_album_id
+                )
+                if query and visible:
+                    visible = disc_num in matching_discs
             else:
                 visible = self._active_album_id is None
-                title = album.get('name', '') if album else item.text()
                 if query and album:
                     visible = visible and self._album_matches_query(album, query)
-            if query and item_type == 'song' and query not in str(title).casefold():
-                visible = False
             self.list_widget.setRowHidden(row, not visible)
 
     def _filter_lists(self, text):
@@ -995,12 +1673,15 @@ class PlaylistPanel:
                     row, bool(query and query not in str(title).casefold())
                 )
 
-    @staticmethod
-    def _album_matches_query(album, query):
-        if query in str(album.get('name', '')).casefold():
+    def _album_matches_query(self, album, query):
+        if (
+            query in str(album.get('name', '')).casefold()
+            or query in str(album.get("artist", "")).casefold()
+        ):
             return True
         return any(
-            query in os.path.splitext(os.path.basename(song_path))[0].casefold()
+            query in self._get_display_title(song_path).casefold()
+            or query in os.path.splitext(os.path.basename(song_path))[0].casefold()
             for song_path in album.get('songs', ())
         )
 
@@ -1015,7 +1696,10 @@ class PlaylistPanel:
             return
         menu = QMenu(self.parent)
         cover_action = menu.addAction(
-            QIcon(resource_path("assets/icons/folder-music.png")), "Set Cover Photo..."
+            high_quality_icon(
+                resource_path("assets/icons/folder-music.png"), 20, 20
+            ),
+            "Set Cover Photo...",
         )
         menu.addSeparator()
         remove_action = menu.addAction("Remove Album")
@@ -1058,14 +1742,31 @@ class PlaylistPanel:
         item_type = item.data(self.TYPE_ROLE)
         if item_type == 'album':
             self._album_context_menu(item, pos, list_widget)
+        elif item_type == 'disc':
+            self._disc_context_menu(item, pos, list_widget)
         else:
             self._song_context_menu(item, pos, list_widget)
+
+    def _disc_context_menu(self, item, pos, list_widget=None):
+        list_widget = list_widget or self.list_widget
+        info = item.data(self.DISC_INFO_ROLE) or {}
+        expanded = info.get("expanded", True)
+        menu = QMenu(self.parent)
+        toggle_action = menu.addAction(
+            "Minimize Disk" if expanded else "Expand Disk"
+        )
+        action = menu.exec(list_widget.mapToGlobal(pos))
+        if action == toggle_action:
+            self._toggle_disc(item)
 
     def _album_context_menu(self, item, pos, list_widget=None):
         list_widget = list_widget or self.list_widget
         menu = QMenu(self.parent)
         cover_action = menu.addAction(
-            QIcon(resource_path("assets/icons/folder-music.png")), "Set Cover Photo..."
+            high_quality_icon(
+                resource_path("assets/icons/folder-music.png"), 20, 20
+            ),
+            "Set Cover Photo...",
         )
         menu.addSeparator()
         remove_action = menu.addAction("Remove Album")
@@ -1080,7 +1781,12 @@ class PlaylistPanel:
     def _song_context_menu(self, item, pos, list_widget=None):
         list_widget = list_widget or item.listWidget() or self.list_widget
         menu = QMenu(self.parent)
-        import_lrc = menu.addAction(QIcon(resource_path("assets/icons/lyrics.png")), "Import Lyrics...")
+        import_lrc = menu.addAction(
+            high_quality_icon(
+                resource_path("assets/icons/lyrics.png"), 20, 20
+            ),
+            "Import Lyrics...",
+        )
         menu.addSeparator()
         remove_action = menu.addAction("Remove from Playlist")
 
@@ -1116,11 +1822,15 @@ class PlaylistPanel:
         if album and album.get('expanded'):
             self._collapse_album(item)
         if album:
-            if album['path'] in self._session_entries:
-                self._session_entries.remove(album['path'])
+            self._album_items.pop(album.get("group_key"), None)
             for song_path in album['songs']:
+                self._forget_session_path(song_path)
                 if song_path in self._play_order:
                     self._play_order.remove(song_path)
+                    path_key = self._normalized_media_path(song_path)
+                    self._play_order_paths.discard(path_key)
+                    self._known_media_paths.discard(path_key)
+                    self._media_records.pop(path_key, None)
         row = self.list_widget.row(item)
         self.list_widget.takeItem(row)
         self.parent.on_playlist_changed()
@@ -1132,28 +1842,69 @@ class PlaylistPanel:
         row = list_widget.row(item)
         list_widget.takeItem(row)
         song_path = item.data(self.PATH_ROLE)
-        if song_path in self._session_entries:
-            self._session_entries.remove(song_path)
+        self._forget_session_path(song_path)
         if song_path in self._play_order:
             self._play_order.remove(song_path)
+        path_key = self._normalized_media_path(song_path)
+        self._play_order_paths.discard(path_key)
+        self._known_media_paths.discard(path_key)
+        self._media_records.pop(path_key, None)
         self.parent.on_playlist_changed()
 
     def _remove_song_from_album(self, item):
         album_id = item.data(self.ALBUM_REF_ROLE)
+        disc_num = item.data(self.DISC_ROLE) or 0
         song_path = item.data(self.PATH_ROLE)
 
         row = self.list_widget.row(item)
         self.list_widget.takeItem(row)
+        self._forget_session_path(song_path)
         if song_path in self._play_order:
             self._play_order.remove(song_path)
+        path_key = self._normalized_media_path(song_path)
+        self._play_order_paths.discard(path_key)
+        self._known_media_paths.discard(path_key)
+        self._media_records.pop(path_key, None)
 
         header_item = self._find_album_header(album_id)
         if header_item:
             album = header_item.data(self.ALBUM_ROLE)
             if song_path in album['songs']:
                 album['songs'].remove(song_path)
+            was_expanded = bool(album.get('expanded'))
+            prev_disc_count = album.get("disc_count", 1) or 1
+            new_disc_count = self._recompute_album_disc_count(album)
             header_item.setData(self.ALBUM_ROLE, album)
             self._update_album_item_text(header_item)
+            if was_expanded and prev_disc_count > 1 and new_disc_count <= 1:
+                self._collapse_album(header_item)
+                self._expand_album(header_item)
+            elif was_expanded and disc_num > 0:
+                remaining_on_disc = sum(
+                    1
+                    for path in album['songs']
+                    if (
+                        self._media_records.get(
+                            self._normalized_media_path(path), {}
+                        ).get("disc_number", 0)
+                        or 0
+                    )
+                    == disc_num
+                )
+                for candidate_row in range(self.list_widget.count()):
+                    candidate = self.list_widget.item(candidate_row)
+                    if (
+                        candidate.data(self.TYPE_ROLE) == 'disc'
+                        and candidate.data(self.ALBUM_REF_ROLE) == album_id
+                        and candidate.data(self.DISC_ROLE) == disc_num
+                    ):
+                        if remaining_on_disc == 0:
+                            self.list_widget.takeItem(candidate_row)
+                        else:
+                            info = dict(candidate.data(self.DISC_INFO_ROLE) or {})
+                            info["song_count"] = remaining_on_disc
+                            candidate.setData(self.DISC_INFO_ROLE, info)
+                        break
 
         self.parent.on_playlist_changed()
 

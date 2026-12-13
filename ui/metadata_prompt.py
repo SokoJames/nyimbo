@@ -10,11 +10,14 @@ from config.themes import get_theme
 class MetadataPrompt(QDialog):
     """Dialog to prompt user for correct artist/title before searching lyrics."""
     
-    def __init__(self, parent, file_path, guessed_artist, guessed_title):
+    def __init__(
+        self, parent, file_path, guessed_artist, guessed_title, search_mode=False
+    ):
         super().__init__(parent)
         self.file_path = file_path
         self.artist = guessed_artist
         self.title = guessed_title
+        self.search_mode = search_mode
         self.accepted = False
         self.sync_requested = False
         self.imported_lyrics = None
@@ -23,27 +26,15 @@ class MetadataPrompt(QDialog):
         self._apply_theme()
     
     def _setup_ui(self):
-        self.setWindowTitle("Lyrics Not Found")
-        self.setMinimumSize(620, 250)
+        self.setWindowTitle(
+            "Search Online Lyrics" if self.search_mode else "Lyrics Not Found"
+        )
+        self.setMinimumSize(460, 150)
         self.setModal(True)
         
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(20, 20, 20, 20)
-        
-        # Header
-        header = QLabel("Lyrics Not Found")
-        header.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
-        header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(header)
-        
-        # Info
-        import os
-        file_name = os.path.basename(self.file_path)
-        info = QLabel(f"Could not find lyrics for:\n{file_name}\n\nPlease verify the artist and title to search again:")
-        info.setWordWrap(True)
-        info.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(info)
         
         # Artist
         artist_layout = QHBoxLayout()
@@ -67,7 +58,7 @@ class MetadataPrompt(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
         
-        self.search_btn = QPushButton("Search Again")
+        self.search_btn = QPushButton("Search" if self.search_mode else "Search Again")
         self.search_btn.setObjectName("searchBtn")
         self.search_btn.clicked.connect(self._on_search)
         self.search_btn.setMinimumHeight(35)
@@ -83,6 +74,10 @@ class MetadataPrompt(QDialog):
         self.skip_btn = QPushButton("Skip")
         self.skip_btn.clicked.connect(self.reject)
         self.skip_btn.setMinimumHeight(35)
+        if self.search_mode:
+            self.import_btn.hide()
+            self.sync_btn.hide()
+            self.skip_btn.setText("Cancel")
         
         btn_layout.addWidget(self.search_btn)
         btn_layout.addWidget(self.import_btn)
@@ -98,6 +93,7 @@ class MetadataPrompt(QDialog):
         surface = theme["surface"]
         text = theme["text"]
         accent = theme["accent"]
+        accent_text = bg
         border = theme["border"]
         input_bg = theme["input_bg"]
         hover = theme["hover"]
@@ -109,7 +105,7 @@ class MetadataPrompt(QDialog):
             QLineEdit:focus {{ border-color: {accent}; }}
             QPushButton {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 8px 16px; font-size: 12px; }}
             QPushButton:hover {{ background-color: {hover}; }}
-            #searchBtn {{ background-color: {accent}; color: white; border: none; font-weight: bold; }}
+            #searchBtn {{ background-color: {accent}; color: {accent_text}; border: none; font-weight: bold; }}
             #searchBtn:hover {{ opacity: 0.9; }}
         """)
     

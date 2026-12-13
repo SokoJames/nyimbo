@@ -7,7 +7,7 @@ class FloatingVideoWindow(QDialog):
     return_requested = pyqtSignal()
     fullscreen_changed = pyqtSignal(bool)
 
-    def __init__(self, video_widget, owner):
+    def __init__(self, video_widget, owner, fullscreen=False):
         super().__init__(
             owner,
             Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint,
@@ -15,7 +15,6 @@ class FloatingVideoWindow(QDialog):
         self.video_widget = video_widget
         self.setWindowTitle("Nyimbo")
         self.setMinimumSize(120, 68)
-        self.resize(400, 225)
         self.return_to_main_after_fullscreen = False
         self._normal_position = None
         self._video_size = QSize(video_widget.video_size)
@@ -23,14 +22,17 @@ class FloatingVideoWindow(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(video_widget)
-        if self._video_size.width() > 0 and self._video_size.height() > 0:
-            self._fit_to_video_size(self._video_size)
-        else:
-            self._fit_to_video_size(QSize(16, 9))
+        if not fullscreen:
+            self.resize(400, 225)
+            if self._video_size.width() > 0 and self._video_size.height() > 0:
+                self._fit_to_video_size(self._video_size)
+            else:
+                self._fit_to_video_size(QSize(16, 9))
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._force_show_unminimized()
+        if self.isMinimized():
+            self._force_show_unminimized()
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -43,11 +45,16 @@ class FloatingVideoWindow(QDialog):
         self.video_widget._schedule_overlay_sync()
 
     def _force_show_unminimized(self):
-        self.show()
-        self.setWindowState(
-            (self.windowState() & ~Qt.WindowState.WindowMinimized)
-            | Qt.WindowState.WindowActive
-        )
+        if not self.isVisible():
+            self.show()
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized or not (
+            state & Qt.WindowState.WindowActive
+        ):
+            self.setWindowState(
+                (state & ~Qt.WindowState.WindowMinimized)
+                | Qt.WindowState.WindowActive
+            )
         self.raise_()
 
     def _fit_to_video_size(self, video_size):

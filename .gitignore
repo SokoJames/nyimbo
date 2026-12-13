@@ -224,4 +224,6 @@ Desktop.ini
 *.tar.gz
 dist/
 build/
+config/youtube_oauth_client.json
 *.spec
+!nyimbo.spec

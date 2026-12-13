@@ -4,6 +4,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
+from core.utils import get_app_version
+
 
 class LRCDownloader:
     """Downloads synced lyrics from lrclib.net and embeds them in media."""
@@ -50,7 +52,7 @@ class LRCDownloader:
             url = f"{LRCDownloader.BASE_URL}/get?{params}"
             
             req = urllib.request.Request(url, headers={
-                'User-Agent': 'LyricsPlayer/2.0',
+                'User-Agent': f'Nyimbo/{get_app_version()}',
                 'Accept': 'application/json'
             })
             
@@ -78,7 +80,7 @@ class LRCDownloader:
             url = f"{LRCDownloader.BASE_URL}/search?{params}"
             
             req = urllib.request.Request(url, headers={
-                'User-Agent': 'LyricsPlayer/2.0',
+                'User-Agent': f'Nyimbo/{get_app_version()}',
                 'Accept': 'application/json'
             })
             

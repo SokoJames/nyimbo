@@ -12,9 +12,10 @@ from PyQt6.QtGui import (
     QColor, QFont, QPainter, QPen, QPixmap, QMouseEvent,
 )
 from mutagen.id3 import TCON
-from core.utils import resource_path
+from core.utils import app_logo_path, high_quality_cover_pixmap, resource_path
 from ui.lyric_animator import LyricAnimator
 from ui.video_widget import outlined_icon
+from core.video_templates import VideoTemplatesPage, TemplateStage
 
 
 class ResponsiveLyricsPage(QWidget):
@@ -197,13 +198,16 @@ class DashboardPanel:
         self.frame.setObjectName("rightPanel")
         self._manual_lyric_font_size = False
         self._last_word_display = None
+        self.status_text = ""
+        self._template_active = False
         
         self._setup()
+        self.video_templates_page = VideoTemplatesPage(parent)
 
     def apply_theme(self, theme):
-        self.timing_edit_button.setIcon(
-            outlined_icon("edit", "#ffffff", "#000000")
-        )
+        icon = outlined_icon("edit", "#ffffff", "#000000")
+        self.timing_edit_button.setIcon(icon)
+        self.stage_edit_button.setIcon(icon)
         self.progress_slider.set_colors(
             theme["accent"],
             theme["text_secondary"],
@@ -226,7 +230,14 @@ class DashboardPanel:
         self.cover_label = QLabel()
         self.cover_label.setFixedSize(56, 56)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.cover_label.setPixmap(
+            high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"),
+                56,
+                56,
+                dpr=self.cover_label.devicePixelRatioF(),
+            )
+        )
         
         song_details = QVBoxLayout()
         song_details.setSpacing(2)
@@ -298,6 +309,7 @@ class DashboardPanel:
         layout.setContentsMargins(0, 0, 0, 0)
         
         scroll = QScrollArea()
+        self.lyrics_scroll = scroll
         scroll.setObjectName("lyricsScroll")
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -315,7 +327,7 @@ class DashboardPanel:
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_logo = QLabel()
         self.empty_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo = QPixmap(resource_path("assets/icons/logo.png"))
+        logo = QPixmap(app_logo_path())
         if not logo.isNull():
             self.empty_logo.setPixmap(
                 logo.scaled(
@@ -356,11 +368,11 @@ class DashboardPanel:
             outlined_icon("edit", "#ffffff", "#000000")
         )
         self.timing_edit_button.setIconSize(QSize(26, 26))
-        self.timing_edit_button.setToolTip("Re-sync lyrics")
-        self.timing_edit_button.setAccessibleName("Re-sync lyrics")
+        self.timing_edit_button.setToolTip("Lyrics & template options")
+        self.timing_edit_button.setAccessibleName("Lyrics and template options")
         self.timing_edit_button.setFixedSize(34, 34)
         self.timing_edit_button.clicked.connect(
-            lambda: self.parent.upload_and_sync_lyrics()
+            lambda: self.parent.show_lyrics_options_menu(self.timing_edit_button)
         )
         self.timing_edit_button.setVisible(False)
         self.timing_edit_slot = QWidget()
@@ -395,17 +407,56 @@ class DashboardPanel:
         scroll.setWidget(content)
         layout.addWidget(scroll)
 
+        # The template stage replaces the plain lyrics view once a template
+        # is chosen.
+        self.template_stage = TemplateStage(self.parent)
+        self.stage_edit_button = QToolButton()
+        self.stage_edit_button.setObjectName("lyricsResyncButton")
+        self.stage_edit_button.setIcon(
+            outlined_icon("edit", "#ffffff", "#000000")
+        )
+        self.stage_edit_button.setIconSize(QSize(26, 26))
+        self.stage_edit_button.setToolTip("Lyrics & template options")
+        self.stage_edit_button.setAccessibleName("Lyrics and template options")
+        self.stage_edit_button.setFixedSize(34, 34)
+        self.stage_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stage_edit_button.clicked.connect(
+            lambda: self.parent.show_lyrics_options_menu(self.stage_edit_button)
+        )
+        self.template_stage.attach_edit_button(self.stage_edit_button)
+        self.template_stage.hide()
+        layout.addWidget(self.template_stage, 1)
+
         # Cross-fade the lyric labels on each line change instead of snapping;
         # the current line also gets a small scale-in "pop" for emphasis.
         self._prev_animator = LyricAnimator(self.prev_lyric)
         self._current_animator = LyricAnimator(self.current_lyric, pop=True)
         self._next_animator = LyricAnimator(self.next_lyric)
 
+    def set_template(self, template_id):
+        """Make a template the dashboard ('' goes back to plain lyrics)."""
+        self._template_active = bool(template_id)
+        self.template_stage.set_template(template_id)
+        self.lyrics_scroll.setVisible(not self._template_active)
+        self.template_stage.setVisible(self._template_active)
+        if self._template_active:
+            self.song_info.hide()
+            self.progress_frame.show()
+        else:
+            if not self.parent._is_video_mode:
+                self.song_info.show()
+            self.progress_frame.show()
+
+    def set_song_info_visible(self, visible):
+        # The template already shows cover, title and artist.
+        self.song_info.setVisible(visible and not self._template_active)
+
     def set_current_lyric(self, text: str, animate: bool = False):
         """
         Sets the current lyric on the dashboard immediately, safely bypassing animations.
         """
         self._last_word_display = None
+        self.status_text = text or ""
         if hasattr(self, "_current_animator") and self._current_animator is not None:
             try:
                 self._current_animator.set_text(text, animate=False)
@@ -655,7 +706,14 @@ class DashboardPanel:
         self.meta_cover.setObjectName("metaCover")
         self.meta_cover.setFixedSize(120, 120)
         self.meta_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.meta_cover.setPixmap(QPixmap(resource_path("assets/icons/song.png")).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.meta_cover.setPixmap(
+            high_quality_cover_pixmap(
+                resource_path("assets/icons/song.png"),
+                120,
+                120,
+                dpr=self.meta_cover.devicePixelRatioF(),
+            )
+        )
         
         cover_btns = QVBoxLayout()
         cover_btns.setSpacing(5)
@@ -762,3 +820,6 @@ class DashboardPanel:
     
     def get_stack(self):
         return self.stack
+
+    def get_video_templates_page(self):
+        return self.video_templates_page
