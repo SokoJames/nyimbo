@@ -3,7 +3,12 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QFont, QPixmap
-from core.utils import app_logo_path, high_quality_icon, resource_path
+from core.utils import (
+    app_logo_path,
+    high_quality_cover_pixmap,
+    high_quality_icon,
+    resource_path,
+)
 
 
 class HeaderToolbar:
@@ -20,16 +25,14 @@ class HeaderToolbar:
     def _setup(self):
         # Logo image
         logo_label = QLabel()
-        logo_pixmap = QPixmap(app_logo_path())
+        logo_pixmap = high_quality_cover_pixmap(
+            app_logo_path(),
+            28,
+            28,
+            dpr=logo_label.devicePixelRatioF(),
+        )
         if not logo_pixmap.isNull():
-            logo_label.setPixmap(
-                logo_pixmap.scaled(
-                    28,
-                    28,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+            logo_label.setPixmap(logo_pixmap)
         else:
             logo_label.setText("NYIMBO")
             logo_label.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))

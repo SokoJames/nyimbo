@@ -1,7 +1,28 @@
+from functools import lru_cache
+
 import numpy as np
 
 
 SPECTRUM_BAR_COUNT = 48
+
+
+@lru_cache(maxsize=16)
+def _visualizer_plan(sample_count: int, sample_rate: int):
+    window = np.hanning(sample_count).astype(np.float32)
+    scale = np.float32(2.0 / max(1.0, float(window.sum())))
+    frequencies = np.fft.rfftfreq(sample_count, 1.0 / sample_rate)
+
+    upper_frequency = min(16000.0, sample_rate / 2)
+    edges = np.geomspace(45.0, upper_frequency, SPECTRUM_BAR_COUNT + 1)
+    band_slices = []
+    for index in range(SPECTRUM_BAR_COUNT):
+        start = int(np.searchsorted(frequencies, edges[index], side="left"))
+        end = int(np.searchsorted(frequencies, edges[index + 1], side="left"))
+        band_slices.append((start, end))
+
+    bass_start = int(np.searchsorted(frequencies, 45.0, side="left"))
+    bass_end = int(np.searchsorted(frequencies, 180.0, side="right"))
+    return window, scale, tuple(band_slices), bass_start, bass_end
 
 
 def analyze_audio_chunk(samples, sample_rate, previous_bass_level=0.0):
@@ -17,30 +38,23 @@ def analyze_audio_chunk(samples, sample_rate, previous_bass_level=0.0):
         if samples.ndim > 1
         else samples
     )
-    window = np.hanning(len(mono))
-    spectrum = np.abs(np.fft.rfft(mono * window))
-    spectrum *= 2.0 / max(1.0, float(window.sum()))
-    frequencies = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
-
-    upper_frequency = min(16000.0, sample_rate / 2)
-    edges = np.geomspace(45.0, upper_frequency, SPECTRUM_BAR_COUNT + 1)
-    levels = np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32)
-    for index in range(SPECTRUM_BAR_COUNT):
-        band = spectrum[
-            (frequencies >= edges[index])
-            & (frequencies < edges[index + 1])
-        ]
-        if len(band):
-            levels[index] = np.sqrt(
-                min(1.0, float(np.max(band)) * 1.5)
-            )
-
-    bass = spectrum[(frequencies >= 45.0) & (frequencies <= 180.0)]
-    bass_level = (
-        float(np.sqrt(np.mean(bass * bass)))
-        if len(bass)
-        else 0.0
+    window, scale, band_slices, bass_start, bass_end = _visualizer_plan(
+        len(mono), int(sample_rate)
     )
+    spectrum = np.abs(np.fft.rfft(mono * window))
+    spectrum *= scale
+
+    levels = np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32)
+    for index, (start, end) in enumerate(band_slices):
+        if end > start:
+            peak = float(np.max(spectrum[start:end]))
+            levels[index] = np.sqrt(min(1.0, peak * 1.5))
+
+    if bass_end > bass_start:
+        bass = spectrum[bass_start:bass_end]
+        bass_level = float(np.sqrt(np.mean(bass * bass)))
+    else:
+        bass_level = 0.0
     attack = max(0.0, bass_level - previous_bass_level)
     envelope = max(bass_level, previous_bass_level * 0.82)
     beat_level = min(1.0, bass_level * 0.35 + attack * 10.0)

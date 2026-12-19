@@ -90,13 +90,14 @@ class AudioEngine:
 
     def load_decoded(self, file_path, decoded):
         samples, samplerate, channels = decoded
+        self._teardown_stream()
         try:
             new_stream = sd.OutputStream(
                 samplerate=samplerate,
                 channels=channels,
                 dtype='float32',
-                blocksize=1024,
-                latency='low',
+                blocksize=2048,
+                latency=0.06,
                 callback=self._callback,
             )
             new_stream.start()
@@ -104,7 +105,6 @@ class AudioEngine:
             print(f"Error loading audio file '{file_path}': {e}")
             return False
 
-        self._teardown_stream()
         with self._lock:
             self._samples = samples
             self._samplerate = samplerate
@@ -133,8 +133,8 @@ class AudioEngine:
             samplerate=self._samplerate,
             channels=self._channels,
             dtype='float32',
-            blocksize=1024,
-            latency='low',
+            blocksize=2048,
+            latency=0.06,
             callback=self._callback,
         )
         self._stream.start()
@@ -190,7 +190,8 @@ class AudioEngine:
         except Exception:
             processed = chunk
 
-        outdata[:] = np.clip(processed * self.volume, -1.0, 1.0)
+        np.multiply(processed, self.volume, out=outdata)
+        np.clip(outdata, -1.0, 1.0, out=outdata)
 
     # -- transport -------------------------------------------------------
 

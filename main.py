@@ -13,11 +13,13 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")
 
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from core.utils import app_logo_relative_path, get_app_version
+from core.utils import app_logo_relative_path, build_app_icon, get_app_version
 from core.windows_integration import (
+    refresh_window_taskbar_icon,
     register_windows_file_associations,
     set_windows_app_id,
 )
@@ -54,8 +56,6 @@ def _forward_paths_to_running_instance(paths: list[str]) -> bool:
 
 def main():
     set_windows_app_id()
-    if getattr(sys, "frozen", False) and sys.platform == "win32":
-        register_windows_file_associations(sys.executable)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Nyimbo")
@@ -71,10 +71,21 @@ def main():
     icon_path = resource_path(app_logo_relative_path())
     if not os.path.exists(icon_path):
         icon_path = resource_path("assets/icons/logo.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    app_icon = build_app_icon(icon_path)
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     window = MainWindow()
+    if not app_icon.isNull():
+        window.setWindowIcon(app_icon)
+
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
+        def _sync_windows_shell():
+            register_windows_file_associations(sys.executable)
+            if QGuiApplication.platformName() == "windows":
+                refresh_window_taskbar_icon(int(window.winId()))
+
+        QTimer.singleShot(250, _sync_windows_shell)
 
     server = QLocalServer(window)
     if not server.listen(SINGLE_INSTANCE_SERVER_NAME):

@@ -1,4 +1,5 @@
 import ctypes
+from ctypes import wintypes
 import os
 import sys
 
@@ -23,6 +24,34 @@ def set_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> bool:
         return False
 
 
+def refresh_window_taskbar_icon(hwnd: int) -> bool:
+    """Re-send WM_SETICON on Windows so the taskbar refreshes the window icon."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        send_message = user32.SendMessageW
+        if isinstance(send_message, ctypes._CFuncPtr):
+            send_message.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            send_message.restype = wintypes.LPARAM
+        wm_geticon = 0x007F
+        wm_seticon = 0x0080
+        updated = False
+        for icon_type in (1, 0):  # ICON_BIG=1, ICON_SMALL=0
+            hicon = send_message(hwnd, wm_geticon, icon_type, 0)
+            if hicon:
+                send_message(hwnd, wm_seticon, icon_type, hicon)
+                updated = True
+        return updated
+    except Exception:
+        return False
+
+
 def _prog_id_for_extension(extension: str) -> str:
     return VIDEO_PROG_ID if extension.lower() in VIDEO_EXTENSIONS else AUDIO_PROG_ID
 
@@ -32,8 +61,15 @@ def _set_reg_value(winreg_mod, root, subkey: str, name: str, value, reg_type: in
     try:
         with winreg_mod.OpenKey(root, subkey, 0, winreg_mod.KEY_READ) as key:
             existing_val, existing_type = winreg_mod.QueryValueEx(key, name)
-            if existing_type == reg_type and existing_val == value:
-                return False
+            if existing_type == reg_type:
+                if existing_val == value:
+                    return False
+                if (
+                    reg_type == getattr(winreg_mod, "REG_NONE", 0)
+                    and not existing_val
+                    and not value
+                ):
+                    return False
     except OSError:
         pass
 

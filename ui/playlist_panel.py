@@ -1,6 +1,5 @@
 import os
 import re
-import cv2
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QMenu, QFileDialog, QMessageBox,
@@ -66,6 +65,11 @@ class VideoThumbnailWorker(QRunnable):
     def run(self):
         image = QImage()
         capture = None
+        try:
+            import cv2
+        except ImportError:
+            self.signals.ready.emit(self.file_path, image)
+            return
         try:
             capture = cv2.VideoCapture(self.file_path)
             if capture.isOpened():
@@ -456,35 +460,6 @@ class PlaylistPanel:
         layout = QVBoxLayout(self.frame)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        header = QFrame()
-        header.setObjectName("playlistHeader")
-        header.setMaximumHeight(40)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(12, 8, 12, 8)
-
-        title = QLabel("Playlist")
-        title.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-
-        add_btn = QPushButton()
-        add_btn.setIcon(
-            high_quality_icon(
-                resource_path("assets/icons/folder-music.png"),
-                18,
-                18,
-                dpr=self.frame.devicePixelRatioF(),
-            )
-        )
-        add_btn.setIconSize(QSize(18, 18))
-        add_btn.setFixedSize(28, 28)
-        add_btn.setToolTip("Add an album folder or audio/video files")
-        add_btn.setStyleSheet("QPushButton { background: transparent; border: none; }")
-        add_btn.clicked.connect(self._add_files)
-        header_layout.addWidget(add_btn)
-
-        layout.addWidget(header)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName("playlistSearch")

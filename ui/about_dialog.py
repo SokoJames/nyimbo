@@ -4,7 +4,12 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap, QDesktopServices, QIcon
 from PyQt6.QtCore import QUrl
-from core.utils import app_logo_path, get_app_version, resource_path
+from core.utils import (
+    app_logo_path,
+    get_app_version,
+    high_quality_cover_pixmap,
+    resource_path,
+)
 from ui.authors_page import AuthorsPage
 from ui.license_page import LicensePage
 from ui.credits_page import CreditsPage
@@ -37,9 +42,14 @@ class AboutPage(QWidget):
         # Logo
         logo_label = QLabel()
         logo_label.setObjectName("aboutLogo")
-        logo_pixmap = QPixmap(app_logo_path())
+        logo_pixmap = high_quality_cover_pixmap(
+            app_logo_path(),
+            80,
+            80,
+            dpr=logo_label.devicePixelRatioF(),
+        )
         if not logo_pixmap.isNull():
-            logo_label.setPixmap(logo_pixmap.scaled(80, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            logo_label.setPixmap(logo_pixmap)
         logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.main_layout.addWidget(logo_label)
         

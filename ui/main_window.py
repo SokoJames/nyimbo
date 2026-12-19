@@ -2,6 +2,7 @@ import base64
 import hashlib
 import os
 import re
+import sys
 import tempfile
 from PyQt6.QtWidgets import (
     QMainWindow, QDialog, QWidget, QVBoxLayout, QSplitter,
@@ -11,7 +12,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import (
     Qt, QDate, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSlot,
 )
-from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QPixmap
+from PyQt6.QtGui import QAction, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
 
 from mutagen.mp3 import MP3
 from mutagen.id3 import (
@@ -35,7 +36,8 @@ from core.updater import (
     launch_downloaded_update,
     select_release_asset,
 )
-from core.utils import get_app_version, high_quality_cover_pixmap, resource_path
+from core.utils import build_app_icon, get_app_version, high_quality_cover_pixmap, resource_path
+from core.windows_integration import refresh_window_taskbar_icon
 from config.themes import get_theme
 from config.youtube import (
     YOUTUBE_OAUTH_CLIENT_JSON_PATH,
@@ -101,6 +103,10 @@ class MainWindow(QMainWindow):
         self._audio_started = False
         self._audio_load_generation = 0
         self._audio_load_workers = {}
+        self._taskbar_icon_refreshed = False
+        self._last_total_time_text = "00:00"
+        self._last_current_time_text = "00:00"
+        self._last_slider_value = 0
         
         self.settings = QSettings("Nyimbo", "Nyimbo")
         self._saved_lyric_font_size = (
@@ -198,10 +204,14 @@ class MainWindow(QMainWindow):
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.timeout.connect(self.check_for_updates_silently)
         self._update_check_timer.start(3000)
-        QTimer.singleShot(0, self.playlist_panel.start_library_scan)
+        QTimer.singleShot(800, self.playlist_panel.start_library_scan)
     
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")
+        if self.windowIcon().isNull():
+            app_icon = build_app_icon()
+            if not app_icon.isNull():
+                self.setWindowIcon(app_icon)
         self.setMinimumSize(1000, 600)
         self.resize(1100, 650)
         
@@ -567,9 +577,21 @@ class MainWindow(QMainWindow):
         super().hideEvent(event)
         QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
 
+    def _refresh_windows_taskbar_icon(self):
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+            refresh_window_taskbar_icon(int(self.winId()))
+
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
+        if (
+            not self._taskbar_icon_refreshed
+            and sys.platform == "win32"
+            and QGuiApplication.platformName() == "windows"
+        ):
+            self._taskbar_icon_refreshed = True
+            QTimer.singleShot(0, self._refresh_windows_taskbar_icon)
+            QTimer.singleShot(500, self._refresh_windows_taskbar_icon)
 
     def toggle_video_popout(self, fullscreen=False, position=None):
         if not self._is_video_mode:
@@ -2223,6 +2245,9 @@ class MainWindow(QMainWindow):
         self.dashboard.total_time.setText("00:00")
         self.dashboard.current_time.setText("00:00")
         self.dashboard.progress_slider.setValue(0)
+        self._last_total_time_text = "00:00"
+        self._last_current_time_text = "00:00"
+        self._last_slider_value = 0
         self.dashboard.progress_slider.clear_spectrum()
         self.header.set_play_icon(self.header.icon("play.png"))
         self.setWindowTitle(f"Nyimbo - Loading {os.path.basename(file_path)}")
@@ -2901,6 +2926,8 @@ class MainWindow(QMainWindow):
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.progress_slider.clear_spectrum()
         self.dashboard.current_time.setText("00:00")
+        self._last_current_time_text = "00:00"
+        self._last_slider_value = 0
         self.dashboard.set_prev_lyric("")
         self.dashboard.set_next_lyric("")
         self.seek_pending = None
@@ -3035,11 +3062,20 @@ class MainWindow(QMainWindow):
         
         if duration > 0:
             dm, ds = divmod(int(duration), 60)
-            self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
-            self.dashboard.current_time.setText(f"{m:02d}:{s:02d}")
-            self.dashboard.progress_slider.blockSignals(True)
-            self.dashboard.progress_slider.setValue(int((pos / duration) * 1000))
-            self.dashboard.progress_slider.blockSignals(False)
+            total_text = f"{dm:02d}:{ds:02d}"
+            if total_text != self._last_total_time_text:
+                self._last_total_time_text = total_text
+                self.dashboard.total_time.setText(total_text)
+            current_text = f"{m:02d}:{s:02d}"
+            if current_text != self._last_current_time_text:
+                self._last_current_time_text = current_text
+                self.dashboard.current_time.setText(current_text)
+            slider_value = int((pos / duration) * 1000)
+            if slider_value != self._last_slider_value:
+                self._last_slider_value = slider_value
+                self.dashboard.progress_slider.blockSignals(True)
+                self.dashboard.progress_slider.setValue(slider_value)
+                self.dashboard.progress_slider.blockSignals(False)
 
         # Update lyrics
         current_text, prev_text, nxt_text = "", "", ""

@@ -157,22 +157,31 @@ class SpectrumProgressSlider(ClickableSlider):
         painter.drawLine(rect.left(), center_y, rect.right(), center_y)
 
         slot_width = rect.width() / max(1, len(self._spectrum))
+        pen_width = max(1.0, slot_width * 0.52)
+        elapsed_color = QColor(self._accent)
+        elapsed_color.setAlpha(245)
+        elapsed_pen = QPen(
+            elapsed_color,
+            pen_width,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.SquareCap,
+        )
+        remaining_color = QColor(self._muted)
+        remaining_color.setAlpha(155)
+        remaining_pen = QPen(
+            remaining_color,
+            pen_width,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.SquareCap,
+        )
+        half_bar_scale = (rect.height() - 4) * 0.5
         for index, level in enumerate(self._spectrum):
             x = rect.left() + (index + 0.5) * slot_width
-            color = QColor(self._accent if x <= elapsed_x else self._muted)
-            color.setAlpha(245 if x <= elapsed_x else 155)
-            height = 2 + level * (rect.height() - 4)
-            painter.setPen(
-                QPen(
-                    color,
-                    max(1.0, slot_width * 0.52),
-                    Qt.PenStyle.SolidLine,
-                    Qt.PenCapStyle.SquareCap,
-                )
-            )
+            half_height = 1.0 + level * half_bar_scale
+            painter.setPen(elapsed_pen if x <= elapsed_x else remaining_pen)
             painter.drawLine(
-                QPointF(x, center_y - height / 2),
-                QPointF(x, center_y + height / 2),
+                QPointF(x, center_y - half_height),
+                QPointF(x, center_y + half_height),
             )
 
         painter.setPen(QPen(self._accent, 1.5))
@@ -327,16 +336,14 @@ class DashboardPanel:
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_logo = QLabel()
         self.empty_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo = QPixmap(app_logo_path())
+        logo = high_quality_cover_pixmap(
+            app_logo_path(),
+            180,
+            90,
+            dpr=self.empty_logo.devicePixelRatioF(),
+        )
         if not logo.isNull():
-            self.empty_logo.setPixmap(
-                logo.scaled(
-                    180,
-                    90,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+            self.empty_logo.setPixmap(logo)
         self.empty_message = QLabel("Ready to play")
         self.empty_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_logo)

@@ -13,6 +13,7 @@ from core.windows_integration import (
     ALL_MEDIA_EXTENSIONS,
     AUDIO_PROG_ID,
     VIDEO_PROG_ID,
+    refresh_window_taskbar_icon,
     register_windows_file_associations,
 )
 from ui.main_window import MainWindow
@@ -127,6 +128,94 @@ class WindowsIntegrationTests(unittest.TestCase):
                 load_audio.assert_called_once_with(song_path, autoplay=True)
             finally:
                 window.close()
+
+    def test_main_window_has_explicit_non_null_window_icon(self):
+        with patch.object(PlaylistPanel, "start_library_scan"):
+            window = MainWindow()
+        try:
+            self.assertFalse(window.windowIcon().isNull())
+        finally:
+            window.close()
+
+    def test_refresh_window_taskbar_icon_resends_existing_hicons(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows HWND icon refresh test")
+
+        calls = []
+
+        def fake_send_message(_hwnd, msg, wparam, lparam):
+            calls.append((msg, wparam, lparam))
+            if msg == 0x007F:  # WM_GETICON
+                return 100 + wparam
+            return 0
+
+        user32 = SimpleNamespace(SendMessageW=Mock(side_effect=fake_send_message))
+        with patch("core.windows_integration.ctypes.windll", SimpleNamespace(user32=user32)):
+            self.assertTrue(refresh_window_taskbar_icon(12345))
+
+        self.assertIn((0x0080, 1, 101), calls)
+        self.assertIn((0x0080, 0, 100), calls)
+
+    def test_register_windows_file_associations_treats_none_reg_none_as_unchanged(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows registry integration test")
+
+        stored = {}
+
+        class FakeKey:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeWinreg:
+            HKEY_CURRENT_USER = object()
+            KEY_READ = 1
+            KEY_SET_VALUE = 2
+            REG_SZ = 1
+            REG_NONE = 0
+
+            def OpenKey(self, _root, subkey, _reserved, _access):
+                if subkey not in stored:
+                    raise OSError("not found")
+                return FakeKey(subkey)
+
+            def CreateKeyEx(self, _root, subkey, _reserved, _access):
+                stored.setdefault(subkey, {})
+                return FakeKey(subkey)
+
+            def QueryValueEx(self, key, name):
+                bucket = stored.get(key.path, {})
+                if name not in bucket:
+                    raise OSError("not found")
+                val, reg_type = bucket[name]
+                if reg_type == self.REG_NONE and val == b"":
+                    return None, reg_type
+                return val, reg_type
+
+            def SetValueEx(self, key, name, _reserved, reg_type, value):
+                stored.setdefault(key.path, {})[name] = (value, reg_type)
+
+        with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as exe_file:
+            exe_path = exe_file.name
+
+        try:
+            shell32 = SimpleNamespace(SHChangeNotify=Mock())
+            with (
+                patch.dict("sys.modules", {"winreg": FakeWinreg()}),
+                patch("core.windows_integration.ctypes.windll", SimpleNamespace(shell32=shell32)),
+            ):
+                self.assertTrue(register_windows_file_associations(exe_path))
+                shell32.SHChangeNotify.reset_mock()
+                self.assertTrue(register_windows_file_associations(exe_path))
+                shell32.SHChangeNotify.assert_not_called()
+        finally:
+            if os.path.exists(exe_path):
+                os.remove(exe_path)
 
 
 if __name__ == "__main__":

@@ -62,8 +62,78 @@ def app_logo_path(current_date=None) -> str:
     return resource_path(os.path.join("assets", "icons", "logo.png"))
 
 
+_APP_ICON_CACHE = {}
+_PIXMAP_CACHE = {}
+_ICON_CACHE = {}
+_CACHE_LIMIT = 128
+
+
+def _fast_reduce_for_target(pil_image: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Box-reduce oversized images before LANCZOS so large PNGs resize quickly."""
+    src_w, src_h = pil_image.size
+    if src_w > target_w * 4 and src_h > target_h * 4:
+        factor = min(src_w // (target_w * 2), src_h // (target_h * 2))
+        if factor >= 2:
+            return pil_image.reduce(factor)
+    return pil_image
+
+
+def build_app_icon(source: str = None, current_date=None) -> QIcon:
+    """Build a multi-resolution QIcon for window and Windows taskbar display."""
+    path = source or app_logo_path(current_date)
+    if not path or not os.path.exists(path):
+        fallback = resource_path(os.path.join("assets", "icons", "logo.ico"))
+        return QIcon(fallback) if os.path.exists(fallback) else QIcon()
+
+    try:
+        cache_key = (os.path.abspath(path), os.path.getmtime(path))
+    except OSError:
+        cache_key = (os.path.abspath(path), None)
+    cached = _APP_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if path.lower().endswith(".ico"):
+        icon = QIcon(path)
+        if not icon.isNull():
+            _APP_ICON_CACHE[cache_key] = icon
+        return icon
+
+    icon = QIcon()
+    try:
+        with Image.open(path) as opened:
+            opened.load()
+            base = opened if opened.mode == "RGBA" else opened.convert("RGBA")
+        src_w, src_h = base.size
+        if src_w > 0 and src_h > 0:
+            base = _fast_reduce_for_target(base, 256, 256)
+            step_src = base
+            for size in (256, 128, 64, 48, 32, 24, 16):
+                cur_w, cur_h = step_src.size
+                ratio = min(size / cur_w, size / cur_h)
+                new_w = max(1, round(cur_w * ratio))
+                new_h = max(1, round(cur_h * ratio))
+                resized = step_src.resize(
+                    (new_w, new_h), Image.Resampling.LANCZOS
+                )
+                step_src = resized
+                canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                canvas.paste(
+                    resized,
+                    ((size - new_w) // 2, (size - new_h) // 2),
+                )
+                icon.addPixmap(_pil_to_qpixmap(canvas))
+            if not icon.isNull():
+                _APP_ICON_CACHE[cache_key] = icon
+                return icon
+    except Exception:
+        pass
+
+    return QIcon(path)
+
+
 def _pil_to_qpixmap(pil_image: Image.Image, dpr: float = 1.0) -> QPixmap:
-    rgba = pil_image.convert("RGBA")
+    rgba = pil_image if pil_image.mode == "RGBA" else pil_image.convert("RGBA")
     data = rgba.tobytes("raw", "RGBA")
     qimage = QImage(
         data,
@@ -90,14 +160,37 @@ def high_quality_cover_pixmap(
     target_w = max(1, round(width * scale))
     target_h = max(1, round(height * scale))
 
+    cache_key = None
+    if isinstance(source, str) and source and os.path.isfile(source):
+        try:
+            cache_key = (
+                os.path.abspath(source),
+                os.path.getmtime(source),
+                target_w,
+                target_h,
+                round(scale, 2),
+                bool(crop_square),
+            )
+            cached = _PIXMAP_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_key = None
+
     pil_image = None
     try:
         if isinstance(source, (bytes, bytearray, memoryview)) and source:
             with Image.open(io.BytesIO(bytes(source))) as opened:
-                pil_image = opened.copy()
+                opened.load()
+                pil_image = _fast_reduce_for_target(opened, target_w, target_h)
+                if pil_image is opened:
+                    pil_image = opened.copy()
         elif isinstance(source, str) and source and os.path.isfile(source):
             with Image.open(source) as opened:
-                pil_image = opened.copy()
+                opened.load()
+                pil_image = _fast_reduce_for_target(opened, target_w, target_h)
+                if pil_image is opened:
+                    pil_image = opened.copy()
     except Exception:
         pil_image = None
 
@@ -117,15 +210,20 @@ def high_quality_cover_pixmap(
                     cropped = resized.crop(
                         (left, top, left + target_w, top + target_h)
                     )
-                    return _pil_to_qpixmap(cropped, scale)
-
-                ratio = min(target_w / src_w, target_h / src_h)
-                new_w = max(1, round(src_w * ratio))
-                new_h = max(1, round(src_h * ratio))
-                resized = pil_image.resize(
-                    (new_w, new_h), Image.Resampling.LANCZOS
-                )
-                return _pil_to_qpixmap(resized, scale)
+                    result = _pil_to_qpixmap(cropped, scale)
+                else:
+                    ratio = min(target_w / src_w, target_h / src_h)
+                    new_w = max(1, round(src_w * ratio))
+                    new_h = max(1, round(src_h * ratio))
+                    resized = pil_image.resize(
+                        (new_w, new_h), Image.Resampling.LANCZOS
+                    )
+                    result = _pil_to_qpixmap(resized, scale)
+                if cache_key is not None and not result.isNull():
+                    if len(_PIXMAP_CACHE) >= _CACHE_LIMIT:
+                        _PIXMAP_CACHE.clear()
+                    _PIXMAP_CACHE[cache_key] = result
+                return result
         except Exception:
             pass
 
@@ -157,12 +255,38 @@ def high_quality_cover_pixmap(
         scaled = scaled.copy(left, top, target_w, target_h)
     if scale > 1.0:
         scaled.setDevicePixelRatio(scale)
+    if cache_key is not None and not scaled.isNull():
+        if len(_PIXMAP_CACHE) >= _CACHE_LIMIT:
+            _PIXMAP_CACHE.clear()
+        _PIXMAP_CACHE[cache_key] = scaled
     return scaled
 
 
 def high_quality_icon(source, width: int, height: int, dpr: float = 1.0) -> QIcon:
     """Load a PNG icon at its display resolution using high-quality downsampling."""
-    pixmap = high_quality_cover_pixmap(source, width, height, dpr=dpr)
+    scale = max(1.0, float(dpr or 1.0))
+    cache_key = None
+    if isinstance(source, str) and source and os.path.isfile(source):
+        try:
+            cache_key = (
+                os.path.abspath(source),
+                os.path.getmtime(source),
+                int(width),
+                int(height),
+                round(scale, 2),
+            )
+            cached = _ICON_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_key = None
+
+    pixmap = high_quality_cover_pixmap(source, width, height, dpr=scale)
     if pixmap.isNull():
         return QIcon(source) if isinstance(source, str) else QIcon()
-    return QIcon(pixmap)
+    icon = QIcon(pixmap)
+    if cache_key is not None and not icon.isNull():
+        if len(_ICON_CACHE) >= _CACHE_LIMIT:
+            _ICON_CACHE.clear()
+        _ICON_CACHE[cache_key] = icon
+    return icon

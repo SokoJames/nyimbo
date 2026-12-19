@@ -12,7 +12,21 @@ process() many times a second. All shared state is guarded by one lock.
 """
 import threading
 import numpy as np
-from scipy.signal import sosfilt, sosfilt_zi
+
+_SCIPY_SOS = None
+_SCIPY_LOCK = threading.Lock()
+
+
+def _get_scipy_sos():
+    """Lazy-load scipy.signal on first non-flat EQ use to keep startup fast."""
+    global _SCIPY_SOS
+    if _SCIPY_SOS is None:
+        with _SCIPY_LOCK:
+            if _SCIPY_SOS is None:
+                from scipy.signal import sosfilt, sosfilt_zi
+
+                _SCIPY_SOS = (sosfilt, sosfilt_zi)
+    return _SCIPY_SOS
 
 # Standard 10-band graphic EQ center frequencies (Hz).
 EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -66,6 +80,7 @@ class Equalizer:
         self._channels = 2
         self._sos = [None] * len(self.bands)
         self._zi = [None] * len(self.bands)
+        self._is_flat = True
         self._lock = threading.Lock()
 
     # -- setup ------------------------------------------------------------
@@ -75,11 +90,20 @@ class Equalizer:
         with self._lock:
             self._samplerate = samplerate
             self._channels = channels
-            for i, freq in enumerate(self.bands):
-                self._sos[i] = _peaking_sos(freq, self.gains[i], samplerate)
-            self._reset_state_locked()
+            self._is_flat = all(gain == 0.0 for gain in self.gains)
+            if self._is_flat:
+                self._sos = [None] * len(self.bands)
+                self._zi = [None] * len(self.bands)
+                return
+            self._design_locked()
+
+    def _design_locked(self):
+        for i, freq in enumerate(self.bands):
+            self._sos[i] = _peaking_sos(freq, self.gains[i], self._samplerate)
+        self._reset_state_locked()
 
     def _reset_state_locked(self):
+        _, sosfilt_zi = _get_scipy_sos()
         zis = []
         for sos in self._sos:
             zi_single = sosfilt_zi(sos)  # shape (n_sections=1, 2)
@@ -91,7 +115,7 @@ class Equalizer:
         """Clear filter memory - call on seek/stop to avoid a stale-state
         transient bleeding into audio from a totally different position."""
         with self._lock:
-            if self._sos[0] is not None:
+            if self._sos[0] is not None and not self._is_flat:
                 self._reset_state_locked()
 
     # -- controls -----------------------------------------------------------
@@ -100,7 +124,15 @@ class Equalizer:
         gain_db = max(MIN_GAIN_DB, min(MAX_GAIN_DB, gain_db))
         with self._lock:
             self.gains[band_index] = gain_db
-            self._sos[band_index] = _peaking_sos(self.bands[band_index], gain_db, self._samplerate)
+            was_flat = self._is_flat
+            self._is_flat = all(gain == 0.0 for gain in self.gains)
+            if not self._is_flat:
+                if was_flat or self._sos[0] is None:
+                    self._design_locked()
+                else:
+                    self._sos[band_index] = _peaking_sos(
+                        self.bands[band_index], gain_db, self._samplerate
+                    )
         self.preset_name = "Custom"
 
     def load_preset(self, name):
@@ -109,8 +141,16 @@ class Equalizer:
         gains = EQ_PRESETS[name]
         with self._lock:
             self.gains = list(gains)
-            for i, freq in enumerate(self.bands):
-                self._sos[i] = _peaking_sos(freq, self.gains[i], self._samplerate)
+            was_flat = self._is_flat
+            self._is_flat = all(gain == 0.0 for gain in self.gains)
+            if not self._is_flat:
+                if was_flat or self._sos[0] is None:
+                    self._design_locked()
+                else:
+                    for i, freq in enumerate(self.bands):
+                        self._sos[i] = _peaking_sos(
+                            freq, self.gains[i], self._samplerate
+                        )
         self.preset_name = name
 
     def set_enabled(self, enabled):
@@ -120,9 +160,14 @@ class Equalizer:
 
     def process(self, block: np.ndarray) -> np.ndarray:
         """Filter one block of audio. block: float32 array, shape (frames, channels)."""
-        if not self.enabled or self._sos[0] is None:
+        if not self.enabled or self._is_flat:
             return block
+        sosfilt, _ = _get_scipy_sos()
         with self._lock:
+            if self._is_flat:
+                return block
+            if self._sos[0] is None:
+                self._design_locked()
             out = block.astype(np.float64, copy=False)
             for i, sos in enumerate(self._sos):
                 if self.gains[i] == 0.0:
