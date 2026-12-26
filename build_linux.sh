@@ -12,6 +12,11 @@ fi
 APP_NAME="nyimbo"
 DISPLAY_NAME="Nyimbo"
 VERSION="$(tr -d '[:space:]' < version.txt)"
+VERSION="${VERSION#[vV]}"
+if [[ -z "$VERSION" ]]; then
+    echo "Error: version.txt is missing or empty." >&2
+    exit 1
+fi
 DEB_ARCH="$(dpkg --print-architecture)"
 BUILD_ARCH="$DEB_ARCH"
 case "$DEB_ARCH" in
@@ -110,7 +115,7 @@ cat > "${PACKAGE_ROOT}/DEBIAN/postinst" <<POSTINST
 #!/bin/bash
 set -e
 
-VERSION=\$(tr -d '[:space:]' < "${APP_DIR}/version.txt" 2>/dev/null || true)
+VERSION=\$(tr -d '[:space:]' < "${APP_DIR}/version.txt" 2>/dev/null | sed 's/^[vV]//' || true)
 if [ -z "\${VERSION}" ]; then
     VERSION="unknown"
 fi

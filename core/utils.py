@@ -18,17 +18,22 @@ def resource_path(relative_path):
 
 def get_app_version() -> str:
     """Read the application version from version.txt without hardcoding it."""
-    candidates = [
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "version.txt")
+        )
+    candidates.extend([
         resource_path("version.txt"),
         os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "version.txt",
         ),
-    ]
+    ])
     for path in candidates:
         try:
             if os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as handle:
+                with open(path, "r", encoding="utf-8-sig") as handle:
                     version = handle.read().strip()
                 if version:
                     return version.lstrip("vV")

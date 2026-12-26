@@ -17,24 +17,171 @@ from core.audio_visualizer import analyze_audio_chunk, SPECTRUM_BAR_COUNT
 from core.equalizer import Equalizer
 
 
+class _ProgressiveAudioData:
+    """Thread-safe audio buffer filled incrementally from miniaudio.stream_file."""
+
+    CHUNK_FRAMES = 16384
+    PREBUFFER_SECONDS = 0.6
+
+    def __init__(self, file_path):
+        info = miniaudio.get_file_info(file_path)
+        self.file_path = file_path
+        self.samplerate = int(info.sample_rate or 44100)
+        self.channels = 2
+        estimated_frames = max(
+            int(info.num_frames or 0),
+            int(self.samplerate * float(info.duration or 0.0)),
+            self.CHUNK_FRAMES,
+        )
+        # Keep a small margin for VBR tracks whose true frame count slightly
+        # exceeds header estimates so we avoid reallocations in normal play.
+        capacity = int(estimated_frames * 1.02) + self.CHUNK_FRAMES
+        self.samples = np.empty((capacity, self.channels), dtype=np.float32)
+        self.decoded_frames = 0
+        self.estimated_frames = max(1, int(info.num_frames or estimated_frames))
+        self.done = False
+        self.error = ""
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread = None
+        self._generator = miniaudio.stream_file(
+            file_path,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=self.channels,
+            sample_rate=self.samplerate,
+            frames_to_read=self.CHUNK_FRAMES,
+        )
+        # Pre-buffer just enough PCM so playback starts almost immediately.
+        target_prebuffer = max(
+            self.CHUNK_FRAMES,
+            int(self.samplerate * self.PREBUFFER_SECONDS),
+        )
+        try:
+            while self.decoded_frames < target_prebuffer and not self.done:
+                self._read_next_chunk()
+        except Exception:
+            self.cancel()
+            raise
+        if not self.done:
+            self._thread = threading.Thread(
+                target=self._fill_loop,
+                name="nyimbo-audio-decode",
+                daemon=True,
+            )
+            self._thread.start()
+        else:
+            self._close_generator()
+
+    def _close_generator(self):
+        gen = self._generator
+        self._generator = None
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
+    def _append_chunk(self, chunk):
+        n = len(chunk)
+        if n <= 0:
+            return
+        with self._lock:
+            end = self.decoded_frames + n
+            if end > len(self.samples):
+                new_capacity = max(end + self.CHUNK_FRAMES, int(len(self.samples) * 1.25))
+                grown = np.empty((new_capacity, self.channels), dtype=np.float32)
+                if self.decoded_frames > 0:
+                    grown[:self.decoded_frames] = self.samples[:self.decoded_frames]
+                self.samples = grown
+            self.samples[self.decoded_frames:end] = chunk
+            self.decoded_frames = end
+
+    def _read_next_chunk(self):
+        gen = self._generator
+        if gen is None:
+            self.done = True
+            return
+        try:
+            raw = next(gen)
+        except StopIteration:
+            with self._lock:
+                self.done = True
+            self._close_generator()
+            return
+        chunk = np.frombuffer(raw, dtype=np.float32).reshape(-1, self.channels)
+        if len(chunk) == 0:
+            with self._lock:
+                self.done = True
+            self._close_generator()
+            return
+        self._append_chunk(chunk)
+
+    def _fill_loop(self):
+        try:
+            while not self._cancel.is_set():
+                if self.done:
+                    break
+                self._read_next_chunk()
+        except Exception as exc:
+            with self._lock:
+                self.error = str(exc)
+                self.done = True
+        finally:
+            self._close_generator()
+
+    def cancel(self):
+        self._cancel.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+        self._close_generator()
+
+    def snapshot(self):
+        with self._lock:
+            return self.samples, self.decoded_frames, self.done
+
+    @property
+    def total_frames(self):
+        with self._lock:
+            if self.done:
+                return self.decoded_frames
+            return max(self.decoded_frames, self.estimated_frames)
+
+
 class AudioDecodeSignals(QObject):
     completed = pyqtSignal(int, str, object, str)
 
 
 class AudioDecodeWorker(QRunnable):
-    def __init__(self, request_id, file_path):
+    def __init__(self, request_id, file_path, progressive=False):
         super().__init__()
         self.request_id = request_id
         self.file_path = file_path
+        self.progressive = bool(progressive)
         self.signals = AudioDecodeSignals()
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
 
     def run(self):
+        if self._cancelled:
+            return
         try:
-            decoded = AudioEngine.decode_file(self.file_path)
+            if self.progressive:
+                decoded = AudioEngine.open_progressive(self.file_path)
+            else:
+                decoded = AudioEngine.decode_file(self.file_path)
         except Exception as exc:
-            self.signals.completed.emit(
-                self.request_id, self.file_path, None, str(exc)
-            )
+            if not self._cancelled:
+                self.signals.completed.emit(
+                    self.request_id, self.file_path, None, str(exc)
+                )
+            return
+        if self._cancelled:
+            if isinstance(decoded, _ProgressiveAudioData):
+                decoded.cancel()
             return
         self.signals.completed.emit(
             self.request_id, self.file_path, decoded, ""
@@ -42,6 +189,9 @@ class AudioDecodeWorker(QRunnable):
 
 
 class AudioEngine:
+    DEFAULT_BLOCKSIZE = 2048
+    DEFAULT_LATENCY = 0.12
+
     def __init__(self):
         self.file_path = None
         self.duration = 0.0
@@ -51,6 +201,7 @@ class AudioEngine:
         self.equalizer = Equalizer()
 
         self._samples = None      # float32 np.ndarray, shape (frames, channels)
+        self._progressive = None  # optional _ProgressiveAudioData while streaming
         self._samplerate = 44100
         self._channels = 2
         self._frame_pos = 0
@@ -60,10 +211,7 @@ class AudioEngine:
         self._visualizer_envelope = 0.0
         # Measured from inside the audio callback itself (see _callback) -
         # the real gap, in seconds, between a sample being queued and it
-        # actually reaching the speaker. This is far more reliable than the
-        # stream's static declared `.latency`, which on several backends
-        # (Windows/WASAPI, Bluetooth) just reflects the requested buffer
-        # size rather than the true end-to-end delay.
+        # actually reaching the speaker.
         self._measured_latency = 0.0
 
     # -- loading -------------------------------------------------------
@@ -75,53 +223,97 @@ class AudioEngine:
             output_format=miniaudio.SampleFormat.FLOAT32,
             nchannels=2,
         )
-        samples = np.frombuffer(decoded.samples, dtype=np.float32)
         channels = decoded.nchannels or 2
-        samples = samples.reshape(-1, channels).copy()
+        samples = np.frombuffer(decoded.samples, dtype=np.float32).reshape(
+            -1, channels
+        )
         return samples, decoded.sample_rate, channels
+
+    @staticmethod
+    def open_progressive(file_path):
+        try:
+            return _ProgressiveAudioData(file_path)
+        except Exception:
+            return AudioEngine.decode_file(file_path)
 
     def load(self, file_path: str) -> bool:
         try:
-            decoded = self.decode_file(file_path)
+            decoded = self.open_progressive(file_path)
         except Exception as e:
             print(f"Error loading audio file '{file_path}': {e}")
             return False
         return self.load_decoded(file_path, decoded)
 
-    def load_decoded(self, file_path, decoded):
-        samples, samplerate, channels = decoded
+    def _cancel_progressive(self):
+        prog = self._progressive
+        self._progressive = None
+        if prog is not None:
+            prog.cancel()
+
+    def _ensure_stream(self, samplerate, channels):
+        if (
+            self._stream is not None
+            and self._samplerate == samplerate
+            and self._channels == channels
+        ):
+            try:
+                if self._stream.active:
+                    return self._stream
+            except Exception:
+                pass
         self._teardown_stream()
+        new_stream = sd.OutputStream(
+            samplerate=samplerate,
+            channels=channels,
+            dtype='float32',
+            blocksize=self.DEFAULT_BLOCKSIZE,
+            latency=self.DEFAULT_LATENCY,
+            callback=self._callback,
+        )
+        new_stream.start()
+        return new_stream
+
+    def load_decoded(self, file_path, decoded):
+        is_progressive = isinstance(decoded, _ProgressiveAudioData)
+        if is_progressive:
+            samplerate = decoded.samplerate
+            channels = decoded.channels
+            samples = None
+            duration = decoded.total_frames / samplerate if samplerate else 0.0
+        else:
+            samples, samplerate, channels = decoded
+            duration = len(samples) / samplerate if samplerate else 0.0
+
         try:
-            new_stream = sd.OutputStream(
-                samplerate=samplerate,
-                channels=channels,
-                dtype='float32',
-                blocksize=2048,
-                latency=0.06,
-                callback=self._callback,
-            )
-            new_stream.start()
+            stream = self._ensure_stream(samplerate, channels)
         except Exception as e:
+            if is_progressive:
+                decoded.cancel()
             print(f"Error loading audio file '{file_path}': {e}")
             return False
 
+        old_prog = None
         with self._lock:
-            self._samples = samples
+            old_prog = self._progressive
+            self._progressive = decoded if is_progressive else None
+            self._samples = None if is_progressive else samples
             self._samplerate = samplerate
             self._channels = channels
             self._frame_pos = 0
             self._busy = False
             self._visualizer_envelope = 0.0
-            # Seed with the stream's declared latency so get_position() has
-            # a reasonable value before the first callback has run and
-            # measured the real one.
             try:
-                self._measured_latency = float(new_stream.latency or 0.0)
+                declared = float(stream.latency or 0.0)
+                if self._stream is not stream or self._measured_latency <= 0.0:
+                    self._measured_latency = declared
             except Exception:
-                self._measured_latency = 0.0
-        self._stream = new_stream
+                if self._stream is not stream:
+                    self._measured_latency = 0.0
+        if old_prog is not None and old_prog is not decoded:
+            old_prog.cancel()
+        self._stream = stream
 
-        self.duration = len(samples) / samplerate if samplerate else 0.0
+        self.duration = duration
         self.equalizer.design(samplerate, channels)
         self.file_path = file_path
         self.started = False
@@ -133,8 +325,8 @@ class AudioEngine:
             samplerate=self._samplerate,
             channels=self._channels,
             dtype='float32',
-            blocksize=2048,
-            latency=0.06,
+            blocksize=self.DEFAULT_BLOCKSIZE,
+            latency=self.DEFAULT_LATENCY,
             callback=self._callback,
         )
         self._stream.start()
@@ -148,50 +340,65 @@ class AudioEngine:
                 pass
             self._stream = None
 
+    def _buffer_info_locked(self):
+        prog = self._progressive
+        if prog is not None:
+            samples, available, done = prog.snapshot()
+            return samples, available, done
+        if self._samples is None:
+            return None, 0, True
+        return self._samples, len(self._samples), True
+
     def _callback(self, outdata, frames, time_info, status):
         with self._lock:
-            if not self.is_playing or self._samples is None:
+            if not self.is_playing:
+                outdata.fill(0)
+                return
+
+            samples, available, decode_done = self._buffer_info_locked()
+            if samples is None:
                 outdata.fill(0)
                 return
 
             start = self._frame_pos
-            end = start + frames
-            chunk = self._samples[start:end]
+            if start >= available:
+                outdata.fill(0)
+                if decode_done:
+                    self._frame_pos = available
+                    self._busy = False
+                return
 
-            if len(chunk) < frames:
-                pad = np.zeros((frames - len(chunk), self._channels), dtype=np.float32)
-                chunk = np.concatenate([chunk, pad], axis=0) if len(chunk) else pad
-                self._frame_pos = len(self._samples)
+            end = min(start + frames, available)
+            count = end - start
+            chunk = samples[start:end]
+            if count == frames:
+                self._frame_pos = end
+            elif decode_done:
+                self._frame_pos = available
                 self._busy = False
             else:
                 self._frame_pos = end
 
-            # PortAudio's own timing info: outputBufferDacTime is when this
-            # buffer's first sample will actually hit the speaker;
-            # currentTime is "now" in that same clock domain. Their
-            # difference is the true, live output delay - measured fresh on
-            # every callback (roughly every ~20ms), so it tracks reality
-            # even when the OS/driver's actual buffering doesn't match
-            # whatever was nominally requested when the stream was opened.
-            try:
-                measured = time_info.outputBufferDacTime - time_info.currentTime
-                # Some backends report currentTime/outputBufferDacTime as
-                # equal or unset (both 0), which would look like "zero
-                # latency" and wipe out a perfectly good prior measurement.
-                # Only trust a measurement that's clearly a real, positive
-                # reading.
-                if measured > 0.0005:
-                    self._measured_latency = measured
-            except Exception:
-                pass
+            if time_info is not None:
+                try:
+                    measured = time_info.outputBufferDacTime - time_info.currentTime
+                    if measured > 0.0005:
+                        self._measured_latency = measured
+                except Exception:
+                    pass
 
         try:
             processed = self.equalizer.process(chunk)
         except Exception:
             processed = chunk
 
-        np.multiply(processed, self.volume, out=outdata)
-        np.clip(outdata, -1.0, 1.0, out=outdata)
+        if count == frames:
+            np.multiply(processed, self.volume, out=outdata)
+            np.clip(outdata, -1.0, 1.0, out=outdata)
+        else:
+            np.multiply(processed, self.volume, out=outdata[:count])
+            np.clip(outdata[:count], -1.0, 1.0, out=outdata[:count])
+            outdata[count:].fill(0)
 
     # -- transport -------------------------------------------------------
 
@@ -199,7 +406,8 @@ class AudioEngine:
         if not self.file_path:
             return
         with self._lock:
-            if self._samples is not None and self._frame_pos >= len(self._samples):
+            _, available, decode_done = self._buffer_info_locked()
+            if decode_done and self._frame_pos >= available:
                 self._frame_pos = 0
                 self.equalizer.reset_state()
             self._busy = True
@@ -215,7 +423,8 @@ class AudioEngine:
     def resume(self):
         if not self.is_playing and self.file_path and self.started:
             with self._lock:
-                self._busy = self._frame_pos < len(self._samples) if self._samples is not None else False
+                _, available, decode_done = self._buffer_info_locked()
+                self._busy = (not decode_done) or (self._frame_pos < available)
             self.is_playing = True
 
     def stop(self):
@@ -227,10 +436,13 @@ class AudioEngine:
         self.equalizer.reset_state()
 
     def seek(self, position: float):
-        if self._samples is None:
-            return
-        position = max(0.0, min(position, self.duration))
         with self._lock:
+            prog = self._progressive
+            if prog is None and self._samples is None:
+                return
+            if prog is not None and prog.done and self._samplerate:
+                self.duration = prog.decoded_frames / self._samplerate
+            position = max(0.0, min(position, self.duration))
             self._frame_pos = int(position * self._samplerate)
             self._busy = True
             self._visualizer_envelope = 0.0
@@ -240,23 +452,30 @@ class AudioEngine:
 
     def get_visualizer_data(self):
         with self._lock:
-            if not self.is_playing or self._samples is None:
+            if not self.is_playing:
                 self._visualizer_envelope = 0.0
                 return (
                     np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32),
                     0.0,
                 )
-            end = self._frame_pos
+            samples, available, _ = self._buffer_info_locked()
+            if samples is None:
+                self._visualizer_envelope = 0.0
+                return (
+                    np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32),
+                    0.0,
+                )
+            end = min(self._frame_pos, available)
             samplerate = self._samplerate
             window_frames = max(512, int(samplerate * 0.046))
-            samples = self._samples[max(0, end - window_frames):end]
+            chunk = samples[max(0, end - window_frames):end]
             previous = self._visualizer_envelope
 
-        if not len(samples):
+        if not len(chunk):
             return np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32), 0.0
 
         levels, beat_level, envelope = analyze_audio_chunk(
-            samples,
+            chunk,
             samplerate,
             previous,
         )
@@ -264,28 +483,15 @@ class AudioEngine:
         return levels, beat_level
 
     def get_position(self) -> float:
-        """Playback position in seconds, adjusted for real output latency.
-
-        _frame_pos tracks how many frames have been handed to the output
-        stream's callback - not how many have actually reached the speaker
-        yet. _measured_latency (updated live from PortAudio's own DAC
-        timing inside _callback, seeded from the stream's declared latency
-        until the first callback runs) is the gap between the two. Without
-        subtracting it, this would report a position further along than
-        what's actually audible, which is what made the video (synced to
-        this value) run visibly ahead of the sound.
-        """
         with self._lock:
+            prog = self._progressive
+            if prog is not None and prog.done and self._samplerate:
+                self.duration = prog.decoded_frames / self._samplerate
             pos = self._frame_pos / self._samplerate if self._samplerate else 0.0
             latency = self._measured_latency
         return max(0.0, pos - latency)
 
     def is_busy(self) -> bool:
-        """True while audio is actively being produced for the loaded track.
-        Distinct from is_playing: this flips False the moment a track finishes
-        on its own, while is_playing (app intent) is only cleared by an
-        explicit pause()/stop() - this pairing is how the UI's playback timer
-        tells "user paused" apart from "track ended naturally"."""
         with self._lock:
             return self._busy
 
@@ -295,4 +501,8 @@ class AudioEngine:
     def cleanup(self):
         self._teardown_stream()
         with self._lock:
+            prog = self._progressive
+            self._progressive = None
             self._samples = None
+        if prog is not None:
+            prog.cancel()

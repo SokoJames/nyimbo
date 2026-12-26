@@ -18,10 +18,44 @@ from mutagen.mp4 import MP4
 from core.media_library import (
     MediaLibraryScanWorker,
     detect_disc_number_from_path,
+    extract_and_cache_album_cover,
     group_media_records,
     read_media_record,
     scan_media_roots,
 )
+
+
+class AlbumCoverSignals(QObject):
+    ready = pyqtSignal(int, str)
+
+
+class AlbumCoverReceiver(QObject):
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self._callback = callback
+
+    @pyqtSlot(int, str)
+    def receive(self, album_id, cover_path):
+        self._callback(album_id, cover_path)
+
+
+class AlbumCoverWorker(QRunnable):
+    def __init__(self, album_id, song_paths, album_key=""):
+        super().__init__()
+        self.album_id = album_id
+        self.song_paths = list(song_paths)
+        self.album_key = album_key
+        self.signals = AlbumCoverSignals()
+
+    def run(self):
+        try:
+            cover_path = extract_and_cache_album_cover(
+                self.song_paths, album_key=self.album_key
+            )
+        except Exception:
+            cover_path = None
+        if cover_path:
+            self.signals.ready.emit(self.album_id, cover_path)
 
 
 class VideoThumbnailSignals(QObject):
@@ -46,6 +80,10 @@ class MediaLibraryScanReceiver(QObject):
     @pyqtSlot(int)
     def progress(self, count):
         self._panel._on_library_scan_progress(count)
+
+    @pyqtSlot(object)
+    def batch_ready(self, records):
+        self._panel._on_library_scan_batch(records)
 
     @pyqtSlot(object, int)
     def completed(self, records, skipped_count):
@@ -77,11 +115,11 @@ class VideoThumbnailWorker(QRunnable):
                 if frame_count > 1:
                     positions = sorted({
                         int((frame_count - 1) * fraction)
-                        for fraction in (0.0, 0.05, 0.2, 0.5, 0.8)
+                        for fraction in (0.1, 0.35, 0.65)
                     })
                     property_id = cv2.CAP_PROP_POS_FRAMES
                 else:
-                    positions = (100, 500, 1000, 3000, 5000)
+                    positions = (500, 2000)
                     property_id = cv2.CAP_PROP_POS_MSEC
 
                 best_score = -1.0
@@ -91,22 +129,30 @@ class VideoThumbnailWorker(QRunnable):
                     if not success:
                         continue
 
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    height, width = frame.shape[:2]
+                    # Downscale before Laplacian sharpness scoring so 1080p/4K
+                    # videos thumbnail quickly without competing with playback.
+                    score_scale = min(320 / width, 240 / height, 1.0)
+                    small = (
+                        cv2.resize(
+                            frame,
+                            (max(1, int(width * score_scale)), max(1, int(height * score_scale))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        if score_scale < 1
+                        else frame
+                    )
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                     mean = float(cv2.mean(gray)[0])
                     sharpness = float(
                         cv2.Laplacian(gray, cv2.CV_64F).var()
                     )
-                    # Prefer in-focus frames while discounting very dark or
-                    # washed-out shots that can score highly from noise alone.
                     exposure = max(0.25, 1.0 - abs(mean - 128.0) / 180.0)
                     score = sharpness * exposure
                     if score <= best_score:
                         continue
 
-                    height, width = frame.shape[:2]
-                    # Retain enough source pixels for HiDPI list icons and
-                    # smooth resizing; the final display size is applied later.
-                    scale = min(960 / width, 720 / height, 1.0)
+                    scale = min(480 / width, 360 / height, 1.0)
                     if scale < 1:
                         frame = cv2.resize(
                             frame,
@@ -435,6 +481,13 @@ class PlaylistPanel:
         self._known_media_paths = set()
         self._media_records = {}
         self._album_items = {}
+        self._received_scan_batch = False
+        self._cover_requested_ids = set()
+        self._cover_pool = QThreadPool(parent)
+        self._cover_pool.setMaxThreadCount(2)
+        self._cover_receiver = AlbumCoverReceiver(
+            self._on_album_cover_ready, parent
+        )
         self._library_scan_worker = None
         self._scan_cancelled = False
         self._library_scan_pool = QThreadPool(parent)
@@ -444,7 +497,8 @@ class PlaylistPanel:
         )
         self._video_thumbnail_cache = {}
         self._video_thumbnail_workers = {}
-        self._thumbnail_pool = QThreadPool.globalInstance()
+        self._thumbnail_pool = QThreadPool(parent)
+        self._thumbnail_pool.setMaxThreadCount(1)
         self._thumbnail_receiver = VideoThumbnailReceiver(
             self._on_video_thumbnail_ready, parent
         )
@@ -812,6 +866,9 @@ class PlaylistPanel:
         worker.signals.progress.connect(
             self._library_scan_receiver.progress
         )
+        worker.signals.batch_ready.connect(
+            self._library_scan_receiver.batch_ready
+        )
         worker.signals.completed.connect(
             self._library_scan_receiver.completed
         )
@@ -819,6 +876,7 @@ class PlaylistPanel:
             self._library_scan_receiver.failed
         )
         self._library_scan_worker = worker
+        self._received_scan_batch = False
         self.parent.statusBar().showMessage(
             "Scanning fixed local drives for music and videos..."
         )
@@ -829,15 +887,26 @@ class PlaylistPanel:
         if self._library_scan_worker is not None:
             self._library_scan_worker.cancel()
         self._library_scan_pool.clear()
+        self._cover_pool.clear()
 
     def _on_library_scan_progress(self, count):
         self.parent.statusBar().showMessage(
             f"Scanning local drives... found {count} media files"
         )
 
+    def _on_library_scan_batch(self, records):
+        if self._scan_cancelled or not records:
+            return
+        self._received_scan_batch = True
+        self.add_library_records(records, notify=False)
+        if self._pending_playing_path_reveal and self._playing_path:
+            self.set_playing_path(self._playing_path)
+
     def _on_library_scan_completed(self, records, skipped_count):
         self._library_scan_worker = None
-        self.add_library_records(records, notify=False)
+        if not self._received_scan_batch:
+            self.add_library_records(records, notify=False)
+        self._received_scan_batch = False
         if self._pending_playing_path_reveal and self._playing_path:
             self.set_playing_path(self._playing_path)
         self.parent.on_playlist_changed()
@@ -926,13 +995,58 @@ class PlaylistPanel:
 
         albums, singles, videos = group_media_records(records)
         added_paths = []
-        for album_group in albums:
-            added_paths.extend(
-                self._add_album_group(album_group, load_covers)
-            )
-        for record in singles + videos:
-            if self._add_media_item(record, create_video_thumbnails):
-                added_paths.append(record["path"])
+        touched_albums = []
+        widgets_to_pause = (self.list_widget, self.videos_list, self.singles_list)
+        for widget in widgets_to_pause:
+            widget.setUpdatesEnabled(False)
+        try:
+            for album_group in albums:
+                new_paths, album_item = self._add_album_group(
+                    album_group, load_covers, defer_filter=True, defer_order=True
+                )
+                added_paths.extend(new_paths)
+                if album_item is not None:
+                    touched_albums.append(album_item)
+            for record in singles + videos:
+                if self._add_media_item(record, create_video_thumbnails):
+                    added_paths.append(record["path"])
+            if touched_albums:
+                for album_item in touched_albums:
+                    album = album_item.data(self.ALBUM_ROLE)
+                    if album:
+                        if not album.get("cover"):
+                            self._request_album_cover(album)
+                if len(touched_albums) == 1:
+                    only_album = touched_albums[0].data(self.ALBUM_ROLE)
+                    if only_album:
+                        self._sync_album_play_order(only_album)
+                else:
+                    # Single O(N) rebuild of play order for large batches.
+                    album_by_song = {}
+                    for album_item in touched_albums:
+                        album = album_item.data(self.ALBUM_ROLE)
+                        if not album:
+                            continue
+                        for sp in album["songs"]:
+                            album_by_song[self._normalized_media_path(sp)] = album
+                    rebuilt = []
+                    emitted_albums = set()
+                    for path in self._play_order:
+                        pkey = self._normalized_media_path(path)
+                        owner = album_by_song.get(pkey)
+                        if owner is None:
+                            rebuilt.append(path)
+                        elif owner["id"] not in emitted_albums:
+                            emitted_albums.add(owner["id"])
+                            rebuilt.extend(owner["songs"])
+                    self._play_order = rebuilt
+                    self._play_order_paths = {
+                        self._normalized_media_path(p) for p in rebuilt
+                    }
+                self._apply_active_album_filter()
+        finally:
+            for widget in widgets_to_pause:
+                widget.setUpdatesEnabled(True)
 
         for path in session_paths or ():
             self._remember_session_path(path)
@@ -960,7 +1074,38 @@ class PlaylistPanel:
             self.parent.on_playlist_changed()
         return len(added_paths)
 
-    def _add_album_group(self, album_group, load_cover):
+    def _request_album_cover(self, album):
+        album_id = album.get("id")
+        songs = album.get("songs") or []
+        if album_id is None or not songs or album.get("cover"):
+            return
+        req_key = (album_id, len(songs))
+        if req_key in self._cover_requested_ids:
+            return
+        self._cover_requested_ids.add(req_key)
+        key = album.get("group_key")
+        album_key = f"{key[0]}|{key[1]}" if isinstance(key, tuple) and len(key) == 2 else ""
+        worker = AlbumCoverWorker(album_id, songs, album_key=album_key)
+        worker.signals.ready.connect(self._cover_receiver.receive)
+        self._cover_pool.start(worker)
+
+    def _on_album_cover_ready(self, album_id, cover_path):
+        if not cover_path:
+            return
+        item = self._find_album_header(album_id)
+        if item is None:
+            return
+        album = item.data(self.ALBUM_ROLE)
+        if not album or album.get("cover"):
+            return
+        album["cover"] = cover_path
+        item.setData(self.ALBUM_ROLE, album)
+        self._update_album_item_text(item)
+        self.list_widget.viewport().update()
+        if self._active_album_id == album_id:
+            self._update_pinned_header(album)
+
+    def _add_album_group(self, album_group, load_cover, defer_filter=False, defer_order=False):
         key = (
             album_group["artist"].casefold(),
             album_group["name"].casefold(),
@@ -977,23 +1122,16 @@ class PlaylistPanel:
             added_records.append(record)
 
         if not added_records:
-            return []
+            return [], None
 
         if item is None:
             first_path = added_records[0]["path"]
-            song_dir = os.path.dirname(first_path)
-            cover_path = self._find_cover_image(song_dir)
-            if not cover_path and detect_disc_number_from_path(first_path) > 0:
-                cover_path = self._find_cover_image(os.path.dirname(song_dir))
-            if not cover_path and load_cover:
-                cover_data = self._get_cover_from_metadata(first_path)
-                if cover_data:
-                    import tempfile
-                    with tempfile.NamedTemporaryFile(
-                        delete=False, suffix=".jpg"
-                    ) as cover_file:
-                        cover_file.write(cover_data)
-                        cover_path = cover_file.name
+            cover_path = None
+            if load_cover:
+                cover_path = extract_and_cache_album_cover(
+                    [r["path"] for r in added_records],
+                    album_key=f"{key[0]}|{key[1]}",
+                )
 
             self._next_album_id += 1
             album = {
@@ -1010,7 +1148,6 @@ class PlaylistPanel:
             item = QListWidgetItem()
             item.setData(self.TYPE_ROLE, "album")
             item.setData(self.ALBUM_ROLE, album)
-            item.setIcon(self._make_cover_icon(cover_path))
             self.list_widget.addItem(item)
             self._album_items[key] = item
         else:
@@ -1033,13 +1170,17 @@ class PlaylistPanel:
             )
         )
         self._recompute_album_disc_count(album)
-        self._sync_album_play_order(album)
+        if not defer_order:
+            self._sync_album_play_order(album)
         item.setData(self.ALBUM_ROLE, album)
         self._update_album_item_text(item)
         if was_expanded:
             self._expand_album(item)
-        self._apply_active_album_filter()
-        return [record["path"] for record in added_records]
+        if not defer_filter:
+            self._apply_active_album_filter()
+        if not defer_order and not album.get("cover"):
+            self._request_album_cover(album)
+        return [record["path"] for record in added_records], item
 
     def _recompute_album_disc_count(self, album):
         disc_numbers = {

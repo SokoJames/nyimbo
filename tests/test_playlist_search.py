@@ -426,6 +426,102 @@ class PlaylistSearchTests(unittest.TestCase):
                 finally:
                     window.close()
 
+    def test_restore_session_resumes_exact_saved_position(self):
+        import struct
+        import tempfile
+        import wave
+        from unittest.mock import patch
+
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as directory:
+            song_path = os.path.join(directory, "resume_song.wav")
+            # 10-second stereo WAV at 44100 Hz
+            with wave.open(song_path, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(struct.pack("<hh", 0, 0) * (44100 * 1))
+
+            saved_pos = 4.25
+            fake_settings = {
+                "playlist/paths": [song_path],
+                "playlist/current_path": song_path,
+                "playback/position": saved_pos,
+                "ui/dark_mode": False,
+            }
+
+            class FakeSettings:
+                def contains(self, key):
+                    return key in fake_settings
+
+                def value(self, key, default=None, type=None):
+                    val = fake_settings.get(key, default)
+                    if type is not None and val is not None:
+                        return type(val)
+                    return val
+
+                def setValue(self, key, val):
+                    fake_settings[key] = val
+
+            decoded = (np.zeros((44100 * 10, 2), dtype=np.float32), 44100, 2)
+
+            def fake_load_decoded(path, data):
+                window.audio.file_path = path
+                window.audio.duration = 10.0
+                window.audio._samples = data[0]
+                window.audio._samplerate = 44100
+                window.audio._channels = 2
+                window.audio._frame_pos = 0
+                window.audio.started = False
+                window.audio.is_playing = False
+                return True
+
+            with (
+                patch.object(PlaylistPanel, "start_library_scan"),
+                patch("ui.main_window.QSettings", return_value=FakeSettings()),
+                patch.object(MainWindow, "_start_lyrics_autofetch"),
+                patch("ui.main_window.AudioDecodeWorker"),
+            ):
+                window = MainWindow()
+                try:
+                    # Pending restore position must survive load_audio()
+                    self.assertEqual(
+                        window._pending_restore_position,
+                        (os.path.abspath(song_path), saved_pos),
+                    )
+                    # Closing before decode finishes must not overwrite position with 0.0
+                    self.assertAlmostEqual(
+                        window._get_savable_playback_position(), saved_pos
+                    )
+
+                    # Simulate worker completing decode
+                    with patch.object(
+                        window.audio, "load_decoded", side_effect=fake_load_decoded
+                    ):
+                        window._on_audio_decoded(
+                            window._audio_load_generation,
+                            os.path.abspath(song_path),
+                            decoded,
+                            "",
+                        )
+
+                    self.assertIsNone(window._pending_restore_position)
+                    self.assertAlmostEqual(window.seek_pending, saved_pos)
+                    self.assertEqual(window.dashboard.current_time.text(), "00:04")
+                    self.assertEqual(window.dashboard.progress_slider.value(), 425)
+                    self.assertEqual(
+                        window.audio._frame_pos, int(saved_pos * 44100)
+                    )
+
+                    # Pressing play must seek to the exact saved position
+                    with patch.object(window.audio, "seek") as mock_seek:
+                        window.toggle_playback()
+                        mock_seek.assert_called_once_with(saved_pos)
+                    self.assertIsNone(window.seek_pending)
+                finally:
+                    window.close()
+
     def test_light_mode_playing_song_is_black_and_bold(self):
         from unittest.mock import patch
 

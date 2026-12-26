@@ -171,6 +171,7 @@ class TemplateStage(QWidget):
         self.template_id = ""
         self._edit_button = None
         self._image = QImage()
+        self._shown = None
         self.setMinimumSize(320, 180)
         self._timer = QTimer(self)
         self._timer.setInterval(200)
@@ -197,6 +198,7 @@ class TemplateStage(QWidget):
 
     def set_template(self, template_id):
         self.template_id = template_id or ""
+        self._shown = None
         if self.template_id:
             self._timer.start()
             self._refresh()
@@ -219,17 +221,33 @@ class TemplateStage(QWidget):
         if not self.template_id or not self.isVisible():
             return
         window = self.parent_window
+        if window.isMinimized():
+            return
+        from PyQt6.QtWidgets import QApplication
+        qapp = QApplication.instance()
+        if qapp is not None and qapp.applicationState() != Qt.ApplicationState.ApplicationActive:
+            return
         dashboard = window.dashboard
         previous, current, following = dashboard.video_templates_page._lyric_lines()
-        # Keep at least export resolution, and render extra pixels on high-DPI
-        # screens so the dashboard preview stays crisp when it fills the stage.
+        title = dashboard.title_label.text()
+        artist = dashboard.artist_label.text()
         dpr = self.devicePixelRatioF()
-        width = max(1920, round(self.width() * dpr))
+        # Size preview to actual on-screen pixels (capped at 1280px wide) so
+        # background multitasking stays smooth; exports still use full 1080p.
+        width = min(1280, max(640, round(self.width() * dpr)))
         height = round(width * 9 / 16)
+        pos_bucket = int(window._get_lyrics_sync_position() * 2) if self.template_id else 0
+        shown = (
+            self.template_id, title, artist, previous, current, following,
+            window.current_cover_data, width, height, pos_bucket,
+        )
+        if shown == self._shown:
+            return
+        self._shown = shown
         frame = render_frame(
             self.template_id,
-            title=dashboard.title_label.text(),
-            artist=dashboard.artist_label.text(),
+            title=title,
+            artist=artist,
             current=current,
             previous=previous,
             following=following,

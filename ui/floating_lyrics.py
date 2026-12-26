@@ -76,6 +76,7 @@ class FloatingLyrics(QWidget):
         self.parent = parent
         self.drag_pos = None
         self._locked_center = None  # anchor point that stays fixed across resizes
+        self._last_text = None
         self.setup_ui()
         self.hide()
 
@@ -109,36 +110,37 @@ class FloatingLyrics(QWidget):
     # ---------- lifecycle ----------
 
     def showEvent(self, event):
-        """Some WMs re-minimize Tool-style top-level windows whenever the
-        parent window is minimized, even after .show() is called. Force
-        the window out of the minimized state every time it becomes
-        visible so it actually renders in the packaged build."""
+        """Ensure Tool-style floating overlay is not left minimized without
+        stealing focus or toggling WindowActive against other apps."""
         super().showEvent(event)
-        self.setWindowState(
-            (self.windowState() & ~Qt.WindowState.WindowMinimized)
-            | Qt.WindowState.WindowActive
-        )
-        self.raise_()
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self.setWindowState(state & ~Qt.WindowState.WindowMinimized)
 
     def _force_show_unminimized(self):
         """Public helper - call this after MainWindow.showMinimized() from
         a QTimer.singleShot(0, ...) so the WM has processed the parent's
         minimize before we try to re-show the widget."""
-        self.show()
-        self.setWindowState(
-            (self.windowState() & ~Qt.WindowState.WindowMinimized)
-            | Qt.WindowState.WindowActive
-        )
+        if not self.isVisible():
+            self.show()
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self.setWindowState(state & ~Qt.WindowState.WindowMinimized)
         self.raise_()
 
     # ---------- lyrics updates ----------
 
     def update_lyrics(self, current_text, previous_text="", next_text=""):
-        if current_text:
-            self.lyrics_label.setText(current_text)
-            self._resize_within_bounds()
+        if not current_text or current_text == self._last_text:
+            return
+        self._last_text = current_text
+        self.lyrics_label.setText(current_text)
+        self._resize_within_bounds()
 
     def clear_lyrics(self):
+        if self._last_text == "" and not self.lyrics_label.text():
+            return
+        self._last_text = ""
         self.lyrics_label.clear()
         self._resize_within_bounds()
 

@@ -1,7 +1,67 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import re
+import sys
 
 from PyInstaller.utils.hooks import collect_all
+
+
+def _read_app_version():
+    if os.path.isfile("version.txt"):
+        with open("version.txt", "r", encoding="utf-8-sig") as handle:
+            raw = handle.read().strip().lstrip("vV")
+        if raw:
+            return raw
+    return "0.0.0"
+
+
+def _build_windows_version_info(version_str):
+    if sys.platform != "win32":
+        return None
+    try:
+        from PyInstaller.utils.win32.versioninfo import (
+            FixedFileInfo, StringFileInfo, StringStruct, StringTable,
+            VarFileInfo, VarStruct, VSVersionInfo,
+        )
+        nums = [int(x) for x in re.findall(r"\d+", version_str)[:4]]
+        while len(nums) < 4:
+            nums.append(0)
+        filevers = tuple(nums)
+        return VSVersionInfo(
+            ffi=FixedFileInfo(
+                filevers=filevers,
+                prodvers=filevers,
+                mask=0x3F,
+                flags=0x0,
+                OS=0x40004,
+                fileType=0x1,
+                subtype=0x0,
+                date=(0, 0),
+            ),
+            kids=[
+                StringFileInfo([
+                    StringTable(
+                        "040904B0",
+                        [
+                            StringStruct("CompanyName", "Soko James"),
+                            StringStruct("FileDescription", "Know The Lyrics - Desktop Lyrics Player"),
+                            StringStruct("FileVersion", version_str),
+                            StringStruct("InternalName", "nyimbo"),
+                            StringStruct("OriginalFilename", "nyimbo.exe"),
+                            StringStruct("ProductName", "Nyimbo"),
+                            StringStruct("ProductVersion", version_str),
+                        ],
+                    )
+                ]),
+                VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+            ],
+        )
+    except Exception:
+        return None
+
+
+_APP_VERSION = _read_app_version()
+_WIN_VERSION_INFO = _build_windows_version_info(_APP_VERSION)
 
 datas = [('assets', 'assets'), ('version.txt', '.'), ('LICENSE', '.')]
 oauth_client_path = os.path.join("config", "youtube_oauth_client.json")
@@ -63,6 +123,7 @@ exe = EXE(
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
+    version=_WIN_VERSION_INFO,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

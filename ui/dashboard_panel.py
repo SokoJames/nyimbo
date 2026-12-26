@@ -110,11 +110,16 @@ class SpectrumProgressSlider(ClickableSlider):
             values = [0.0] * len(self._spectrum)
         if len(values) != len(self._spectrum):
             self._spectrum = [0.0] * len(values)
-        self._spectrum = [
-            current + (target - current) * (0.7 if target > current else 0.24)
-            for current, target in zip(self._spectrum, values)
-        ]
-        self.update()
+        new_spectrum = []
+        changed = False
+        for current, target in zip(self._spectrum, values):
+            updated = current + (target - current) * (0.7 if target > current else 0.24)
+            if abs(updated - current) >= 0.004:
+                changed = True
+            new_spectrum.append(updated)
+        self._spectrum = new_spectrum
+        if changed:
+            self.update()
 
     def set_beat_level(self, level):
         level = max(0.0, min(1.0, float(level)))
@@ -540,9 +545,15 @@ class DashboardPanel:
         self.set_next_lyric("")
 
     def set_prev_lyric(self, text, animate=False):
+        text = text or ""
+        if self.prev_lyric.text() == text:
+            return
         self._prev_animator.set_text(text, animate=animate)
 
     def set_next_lyric(self, text, animate=False):
+        text = text or ""
+        if self.next_lyric.text() == text:
+            return
         self._next_animator.set_text(text, animate=animate)
 
     def animate_lyrics(self, current, prev, next_text, word_index=None):

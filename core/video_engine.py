@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 
 import numpy as np
 from PyQt6.QtCore import QObject, QUrl, pyqtSignal
@@ -30,6 +31,8 @@ class VideoEngine(QObject):
         self._pending_playback_restore = None
         self._audio_envelope = 0.0
         self._audio_envelope_lock = threading.Lock()
+        self._last_spectrum_ts = 0.0
+        self._spectrum_enabled = True
 
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -57,12 +60,19 @@ class VideoEngine(QObject):
         if not os.path.isfile(file_path):
             return False
 
-        self.unload()
+        if self.video_path is not None:
+            self.unload()
+        else:
+            self._pending_playback_restore = None
+            self._reset_audio_envelope()
         self.video_path = file_path
         self.duration = 0.0
         self.is_playing = False
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(file_path)))
         return True
+
+    def set_spectrum_enabled(self, enabled: bool):
+        self._spectrum_enabled = bool(enabled)
 
     def unload(self):
         self._pending_playback_restore = None
@@ -106,8 +116,12 @@ class VideoEngine(QObject):
         )
 
     def _on_audio_buffer_received(self, buffer):
-        if not self.is_playing:
+        if not self.is_playing or not self._spectrum_enabled:
             return
+        now = time.monotonic()
+        if now - self._last_spectrum_ts < 0.032:
+            return
+        self._last_spectrum_ts = now
         audio_format = buffer.format()
         sample_format = audio_format.sampleFormat()
         sample_types = {

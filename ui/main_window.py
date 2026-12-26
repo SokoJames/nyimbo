@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QProgressDialog
 )
 from PyQt6.QtCore import (
-    Qt, QDate, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSlot,
+    Qt, QDate, QObject, QRunnable, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSignal, pyqtSlot,
 )
 from PyQt6.QtGui import QAction, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
 
@@ -61,9 +61,32 @@ from core.youtube_uploader import YouTubeUploadWorker
 from core.video_templates import VIDEO_TEMPLATES, DEFAULT_TEMPLATE_ID
 
 
+class _VideoLyricsExtractSignals(QObject):
+    completed = pyqtSignal(int, str, object)
+
+
+class _VideoLyricsExtractWorker(QRunnable):
+    def __init__(self, request_id, file_path):
+        super().__init__()
+        self.request_id = request_id
+        self.file_path = file_path
+        self.signals = _VideoLyricsExtractSignals()
+
+    def run(self):
+        content = None
+        try:
+            content = LyricsEngine().find_or_extract_lyrics(
+                self.file_path, allow_subprocess=True
+            )
+        except Exception:
+            content = None
+        self.signals.completed.emit(self.request_id, self.file_path, content)
+
+
 class MainWindow(QMainWindow):
     PLAYBACK_TIMER_INTERVAL_MS = 30
     VIDEO_POPOUT_TIMER_INTERVAL_MS = 100
+    BACKGROUND_TIMER_INTERVAL_MS = 100
 
     def __init__(self):
         super().__init__()
@@ -107,6 +130,16 @@ class MainWindow(QMainWindow):
         self._last_total_time_text = "00:00"
         self._last_current_time_text = "00:00"
         self._last_slider_value = 0
+        self._pending_restore_position = None
+        self._last_video_caption = None
+        self._app_active = True
+        self._video_lyrics_workers = {}
+        app = QGuiApplication.instance()
+        if app is not None:
+            self._app_active = (
+                app.applicationState() == Qt.ApplicationState.ApplicationActive
+            )
+            app.applicationStateChanged.connect(self._on_application_state_changed)
         
         self.settings = QSettings("Nyimbo", "Nyimbo")
         self._saved_lyric_font_size = (
@@ -204,7 +237,7 @@ class MainWindow(QMainWindow):
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.timeout.connect(self.check_for_updates_silently)
         self._update_check_timer.start(3000)
-        QTimer.singleShot(800, self.playlist_panel.start_library_scan)
+        QTimer.singleShot(50, self.playlist_panel.start_library_scan)
     
     def setup_ui(self):
         self.setWindowTitle("Nyimbo")
@@ -565,9 +598,21 @@ class MainWindow(QMainWindow):
         else:
             self.floating_lyrics.hide()
 
+    def _is_ui_actively_visible(self):
+        return (
+            not self.isMinimized()
+            and self.isVisible()
+            and self._app_active
+        )
+
+    def _on_application_state_changed(self, state):
+        self._app_active = (state == Qt.ApplicationState.ApplicationActive)
+        self._update_playback_timer_rate()
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == event.Type.WindowStateChange:
+            self._update_playback_timer_rate()
             QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
 
     def hideEvent(self, event):
@@ -628,6 +673,7 @@ class MainWindow(QMainWindow):
     def _refresh_video_caption(self):
         if not self._is_video_mode or not self.lyrics_engine.has_lyrics():
             return
+        self._last_video_caption = None
         self._on_video_position_changed(self.video_engine.get_position())
         self.video_widget._sync_caption_overlay()
 
@@ -650,12 +696,18 @@ class MainWindow(QMainWindow):
             self._floating_video_window is not None
             and self._floating_video_window.isVisible()
         )
-        recording = self.video_recorder.is_recording
-        interval = (
-            self.VIDEO_POPOUT_TIMER_INTERVAL_MS
-            if popout_active and not recording
-            else self.PLAYBACK_TIMER_INTERVAL_MS
-        )
+        recording = getattr(self, "video_recorder", None) is not None and self.video_recorder.is_recording
+        ui_active = self._is_ui_actively_visible()
+        if hasattr(self, "video_engine"):
+            self.video_engine.set_spectrum_enabled(ui_active or recording)
+        if recording:
+            interval = self.PLAYBACK_TIMER_INTERVAL_MS
+        elif popout_active:
+            interval = self.VIDEO_POPOUT_TIMER_INTERVAL_MS
+        elif not ui_active:
+            interval = self.BACKGROUND_TIMER_INTERVAL_MS
+        else:
+            interval = self.PLAYBACK_TIMER_INTERVAL_MS
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
 
@@ -2208,8 +2260,13 @@ class MainWindow(QMainWindow):
 
         self._audio_load_generation += 1
         request_id = self._audio_load_generation
+        for pending_worker in list(self._audio_load_workers.values()):
+            if hasattr(pending_worker, "cancel"):
+                pending_worker.cancel()
         self._audio_load_pool.clear()
         self._audio_load_workers.clear()
+        self._video_lyrics_workers.clear()
+        self._last_video_caption = None
         self.timer.stop()
         self.audio.stop()
         self.video_engine.stop()
@@ -2222,6 +2279,12 @@ class MainWindow(QMainWindow):
         self._lyrics_pending_fetch = None
         self._current_media_path = file_path
         self.settings.setValue("playlist/current_path", file_path or "")
+        if not (
+            self._pending_restore_position is not None
+            and self._pending_restore_position[0] == file_path
+        ):
+            self._pending_restore_position = None
+            self.settings.setValue("playback/position", 0.0)
         self._pending_audio_autoplay = autoplay
         self._sync_offset = 0.0
         self._song_finish_guard = False
@@ -2278,7 +2341,7 @@ class MainWindow(QMainWindow):
                 resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
             )
         )
-        worker = AudioDecodeWorker(request_id, file_path)
+        worker = AudioDecodeWorker(request_id, file_path, progressive=True)
         self._audio_loading = True
         worker.signals.completed.connect(self._on_audio_decoded)
         self._audio_load_workers[request_id] = worker
@@ -2355,17 +2418,53 @@ class MainWindow(QMainWindow):
             self._load_cover_art(file_path)
 
         # Update duration
-        if self._audio_loaded:
-            dm, ds = divmod(int(self.audio.duration), 60)
-        else:
-            dm, ds = divmod(int(self.video_engine.duration), 60)
-        
+        duration = self.audio.duration if self._audio_loaded else self.video_engine.duration
+        dm, ds = divmod(int(duration), 60)
         self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
+        self._last_total_time_text = f"{dm:02d}:{ds:02d}"
+
+        # Restore saved playback position if this load came from session restore.
+        restore_pos = 0.0
+        if (
+            self._pending_restore_position is not None
+            and self._pending_restore_position[0] == file_path
+        ):
+            _, raw_pos = self._pending_restore_position
+            self._pending_restore_position = None
+            if raw_pos and raw_pos > 0:
+                if duration > 0 and raw_pos >= max(0.0, duration - 1.0):
+                    restore_pos = 0.0
+                else:
+                    restore_pos = float(raw_pos)
+
+        if restore_pos > 0:
+            self.seek_pending = restore_pos
+            rm, rs = divmod(int(restore_pos), 60)
+            time_text = f"{rm:02d}:{rs:02d}"
+            self.dashboard.current_time.setText(time_text)
+            self._last_current_time_text = time_text
+            if duration > 0:
+                slider_val = int((restore_pos / duration) * 1000)
+                self._last_slider_value = slider_val
+                self.dashboard.progress_slider.blockSignals(True)
+                self.dashboard.progress_slider.setValue(slider_val)
+                self.dashboard.progress_slider.blockSignals(False)
+            if self._is_video_mode:
+                self.video_engine.restore_playback(restore_pos, autoplay)
+            elif self._audio_loaded and self.audio._samplerate:
+                with self.audio._lock:
+                    self.audio._frame_pos = int(restore_pos * self.audio._samplerate)
+                    self.audio._busy = True
+                    self.audio._measured_latency = 0.0
+
         self.setWindowTitle(f"Nyimbo - {display_name}")
         self.new_cover_data = None
         self.dashboard.set_loading_state(False)
         
         if autoplay:
+            if restore_pos > 0 and not self._is_video_mode and self._audio_loaded:
+                self.audio.seek(restore_pos)
+                self.seek_pending = None
             self._start_playback()
         else:
             self.header.set_play_icon(self.header.icon("play.png"))
@@ -2379,23 +2478,66 @@ class MainWindow(QMainWindow):
         ):
             self.choose_dashboard_template()
 
-        # Look for lyrics
-        lrc_content = self.lyrics_engine.find_or_extract_lyrics(file_path)
+        # Look for lyrics quickly on the UI thread (tags/sidecars only);
+        # offload slow ffmpeg metadata probing for videos so playback starts right away.
+        lrc_content = self.lyrics_engine.find_or_extract_lyrics(
+            file_path, allow_subprocess=False
+        )
         if lrc_content and lrc_content.strip():
             self.lyrics_engine.load_from_string(lrc_content)
             self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
             self.statusbar.showMessage("Loaded lyrics")
+            if restore_pos > 0:
+                current, idx = self.lyrics_engine.get_current_lyric(restore_pos * 1000)
+                if current and idx >= 0:
+                    prev_t = self.lyrics_engine.get_previous(idx) or ""
+                    next_t = self.lyrics_engine.get_next(idx) or ""
+                    word_idx = self.lyrics_engine.get_current_word_index(restore_pos * 1000, idx)
+                    self.dashboard.animate_lyrics(current, prev_t, next_t, word_idx)
             self._start_word_alignment(file_path, lrc_content)
             self._refresh_video_caption()
             return
 
-        if autoplay and self._is_video_mode:
-            # Start lyrics search for video
+        if self._is_video_mode:
+            request_id = self._audio_load_generation
+            extractor = _VideoLyricsExtractWorker(request_id, file_path)
+            self._video_lyrics_workers[request_id] = extractor
+            extractor.signals.completed.connect(
+                lambda rid, path, content, a=primary_artist, t=title, ap=autoplay, dn=display_name:
+                    self._on_video_lyrics_extracted(rid, path, content, a, t, ap, dn)
+            )
+            self._audio_load_pool.start(extractor)
+            return
+
+        if autoplay and not self._is_video_mode:
             self.dashboard.set_current_lyric("Searching lyrics online...")
-            self.statusbar.showMessage(f"Searching lyrics for: {primary_artist or '?'} - {title or display_name}...")
             self._start_lyrics_autofetch(file_path, primary_artist, title)
-        elif autoplay and not self._is_video_mode:
+        else:
+            self._lyrics_pending_fetch = (file_path, primary_artist, title)
+            self.dashboard.set_current_lyric("Lyrics Not Found")
+
+    def _on_video_lyrics_extracted(
+        self, request_id, file_path, content, primary_artist, title, autoplay, display_name
+    ):
+        self._video_lyrics_workers.pop(request_id, None)
+        if (
+            request_id != self._audio_load_generation
+            or file_path != self._current_media_path
+            or self.lyrics_engine.has_lyrics()
+        ):
+            return
+        if content and content.strip():
+            self.lyrics_engine.load_from_string(content)
+            self.dashboard.set_timing_edit_available(self.lyrics_engine.has_lyrics())
+            self.statusbar.showMessage("Loaded lyrics")
+            self._start_word_alignment(file_path, content)
+            self._refresh_video_caption()
+            return
+        if autoplay:
             self.dashboard.set_current_lyric("Searching lyrics online...")
+            self.statusbar.showMessage(
+                f"Searching lyrics for: {primary_artist or '?'} - {title or display_name}..."
+            )
             self._start_lyrics_autofetch(file_path, primary_artist, title)
         else:
             self._lyrics_pending_fetch = (file_path, primary_artist, title)
@@ -2842,6 +2984,9 @@ class MainWindow(QMainWindow):
                 self.video_engine.pause()
                 if self._audio_loaded:
                     self.audio.pause()
+                self.settings.setValue(
+                    "playback/position", self._get_savable_playback_position()
+                )
                 self.timer.stop()
                 self.dashboard.progress_slider.clear_spectrum()
                 self.header.set_play_icon(self.header.icon("play.png"))
@@ -2878,16 +3023,19 @@ class MainWindow(QMainWindow):
         
         if self.audio.is_playing:
             self.audio.pause()
+            self.settings.setValue(
+                "playback/position", self._get_savable_playback_position()
+            )
             self.timer.stop()
             self.dashboard.progress_slider.clear_spectrum()
             self.header.set_play_icon(self.header.icon("play.png"))
             self._audio_started = False
         else:
+            first_play = not self.audio.started
             if self.seek_pending is not None:
                 self.audio.seek(self.seek_pending)
                 self.seek_pending = None
-            first_play = not self.audio.started
-            if first_play:
+            elif first_play:
                 self.audio.play()
             else:
                 self.audio.resume()
@@ -2931,6 +3079,8 @@ class MainWindow(QMainWindow):
         self.dashboard.set_prev_lyric("")
         self.dashboard.set_next_lyric("")
         self.seek_pending = None
+        self._pending_restore_position = None
+        self.settings.setValue("playback/position", 0.0)
         self.video_widget.clear()
         self.content_stack.setCurrentIndex(0)
     
@@ -3014,8 +3164,13 @@ class MainWindow(QMainWindow):
         active_word = self.lyrics_engine.get_current_word_index(
             position * 1000, idx
         )
+        caption_text = current if (current and idx >= 0) else ""
+        caption_key = (caption_text, active_word)
+        if caption_key == self._last_video_caption:
+            return
+        self._last_video_caption = caption_key
         self.video_widget.update_lyrics(
-            current if (current and idx >= 0) else "",
+            caption_text,
             active_word_index=active_word,
         )
     
@@ -3029,10 +3184,6 @@ class MainWindow(QMainWindow):
             if not self.audio.is_playing:
                 return
             pos = self.audio.get_position()
-        if self._audio_loaded and self.audio.is_playing:
-            levels, beat_level = self.audio.get_visualizer_data()
-            self.dashboard.progress_slider.set_spectrum(levels)
-            self.dashboard.progress_slider.set_beat_level(beat_level)
 
         # Check if song finished
         if self._audio_loaded and not self.audio.is_busy() and pos > 0.2:
@@ -3040,9 +3191,19 @@ class MainWindow(QMainWindow):
             return
         
         if not self._audio_loaded and self._is_video_mode:
-            if pos >= self.video_engine.duration:
+            if self.video_engine.duration > 0 and pos >= self.video_engine.duration:
                 self._on_song_finished()
                 return
+
+        recording = bool(
+            getattr(self, "video_recorder", None) and self.video_recorder.is_recording
+        )
+        ui_active = self._is_ui_actively_visible()
+
+        if self._audio_loaded and self.audio.is_playing and (ui_active or recording):
+            levels, beat_level = self.audio.get_visualizer_data()
+            self.dashboard.progress_slider.set_spectrum(levels)
+            self.dashboard.progress_slider.set_beat_level(beat_level)
 
         if self._is_video_mode:
             self._on_video_position_changed(pos)
@@ -3051,31 +3212,32 @@ class MainWindow(QMainWindow):
             self._is_video_mode
             and self._floating_video_window is not None
             and self._floating_video_window.isVisible()
-            and not self.video_recorder.is_recording
+            and not recording
         ):
             return
 
-        # Update position display
+        # Update position display only when visible/active
         pos_ms = pos * 1000
-        m, s = divmod(int(pos), 60)
-        duration = self.audio.duration if self._audio_loaded else (self.video_engine.duration if self._is_video_mode else 0)
-        
-        if duration > 0:
-            dm, ds = divmod(int(duration), 60)
-            total_text = f"{dm:02d}:{ds:02d}"
-            if total_text != self._last_total_time_text:
-                self._last_total_time_text = total_text
-                self.dashboard.total_time.setText(total_text)
-            current_text = f"{m:02d}:{s:02d}"
-            if current_text != self._last_current_time_text:
-                self._last_current_time_text = current_text
-                self.dashboard.current_time.setText(current_text)
-            slider_value = int((pos / duration) * 1000)
-            if slider_value != self._last_slider_value:
-                self._last_slider_value = slider_value
-                self.dashboard.progress_slider.blockSignals(True)
-                self.dashboard.progress_slider.setValue(slider_value)
-                self.dashboard.progress_slider.blockSignals(False)
+        if ui_active or recording:
+            m, s = divmod(int(pos), 60)
+            duration = self.audio.duration if self._audio_loaded else (self.video_engine.duration if self._is_video_mode else 0)
+            
+            if duration > 0:
+                dm, ds = divmod(int(duration), 60)
+                total_text = f"{dm:02d}:{ds:02d}"
+                if total_text != self._last_total_time_text:
+                    self._last_total_time_text = total_text
+                    self.dashboard.total_time.setText(total_text)
+                current_text = f"{m:02d}:{s:02d}"
+                if current_text != self._last_current_time_text:
+                    self._last_current_time_text = current_text
+                    self.dashboard.current_time.setText(current_text)
+                slider_value = int((pos / duration) * 1000)
+                if slider_value != self._last_slider_value:
+                    self._last_slider_value = slider_value
+                    self.dashboard.progress_slider.blockSignals(True)
+                    self.dashboard.progress_slider.setValue(slider_value)
+                    self.dashboard.progress_slider.blockSignals(False)
 
         # Update lyrics
         current_text, prev_text, nxt_text = "", "", ""
@@ -3087,17 +3249,18 @@ class MainWindow(QMainWindow):
                 prev_text = self.lyrics_engine.get_previous(idx) or ""
                 nxt_text = self.lyrics_engine.get_next(idx) or ""
 
-                active_word = self.lyrics_engine.get_current_word_index(
-                    pos_ms, idx
-                )
-                self.dashboard.animate_lyrics(
-                    current_text, prev_text, nxt_text, active_word
-                )
+                if ui_active or recording:
+                    active_word = self.lyrics_engine.get_current_word_index(
+                        pos_ms, idx
+                    )
+                    self.dashboard.animate_lyrics(
+                        current_text, prev_text, nxt_text, active_word
+                    )
                     
                 if hasattr(self, 'floating_lyrics') and self.floating_lyrics.isVisible():
                     self.floating_lyrics.update_lyrics(current_text, prev_text, nxt_text)
 
-        if hasattr(self, 'video_recorder') and self.video_recorder and self.video_recorder.is_recording:
+        if recording:
             self.video_recorder.write_frame(current_text, prev_text, nxt_text, position_seconds=pos)
 
     def _on_song_finished(self):
@@ -3571,12 +3734,31 @@ class MainWindow(QMainWindow):
                 f'Could not export "{song_title}":\n{result}',
             )
 
+    def _get_savable_playback_position(self):
+        if not self._current_media_path:
+            return 0.0
+        if (
+            self._pending_restore_position is not None
+            and self._pending_restore_position[0] == self._current_media_path
+        ):
+            return max(0.0, float(self._pending_restore_position[1]))
+        if self.seek_pending is not None:
+            return max(0.0, float(self.seek_pending))
+        if self._is_video_mode:
+            return max(0.0, float(self.video_engine.get_position()))
+        if self._audio_loaded:
+            return max(0.0, float(self.audio.get_position()))
+        return 0.0
+
     def _save_session(self):
         self.settings.setValue(
             "playlist/paths", self.playlist_panel.get_session_paths()
         )
         self.settings.setValue(
             "playlist/current_path", self._current_media_path or ""
+        )
+        self.settings.setValue(
+            "playback/position", self._get_savable_playback_position()
         )
         self.settings.setValue("playback/volume", self.header.volume_slider.value())
         self.settings.setValue("playback/repeat_mode", self.repeat_mode)
@@ -3612,7 +3794,13 @@ class MainWindow(QMainWindow):
         if geometry is not None:
             self.restoreGeometry(geometry)
         current_path = self.settings.value("playlist/current_path", "", type=str)
+        saved_position = self.settings.value("playback/position", 0.0, type=float)
         if current_path and os.path.isfile(current_path):
+            if saved_position and saved_position > 0:
+                self._pending_restore_position = (
+                    os.path.abspath(current_path),
+                    float(saved_position),
+                )
             self.load_audio(current_path, autoplay=False)
         elif self.playlist_panel.list_widget.count() > 0:
             self.playlist_panel._set_current_tab(0)

@@ -7,7 +7,10 @@ set "APP_EXE=nyimbo.exe"
 set "PYTHON=python"
 if exist ".venv\Scripts\python.exe" set "PYTHON=.venv\Scripts\python.exe"
 if exist "venv\Scripts\python.exe" set "PYTHON=venv\Scripts\python.exe"
-set /p VERSION=<version.txt
+set "VERSION="
+for /f "usebackq delims=" %%V in ("version.txt") do if not defined VERSION set "VERSION=%%V"
+if defined VERSION set "VERSION=%VERSION: =%"
+if defined VERSION if /i "%VERSION:~0,1%"=="v" set "VERSION=%VERSION:~1%"
 if not defined VERSION (
     echo ERROR: version.txt is empty.
     exit /b 1
