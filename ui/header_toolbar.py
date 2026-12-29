@@ -255,9 +255,9 @@ class HeaderToolbar:
         if prog_layout is not None:
             prog_layout.setContentsMargins(16, 6, 16, 2)
             prog_layout.setSpacing(10)
-        progress_frame.setMaximumHeight(34)
-        progress_frame.setMinimumHeight(30)
-        dashboard.progress_slider.setFixedHeight(24)
+        progress_frame.setMaximumHeight(42)
+        progress_frame.setMinimumHeight(38)
+        dashboard.progress_slider.setFixedHeight(32)
         dashboard.current_time.setFont(QFont("Segoe UI", 9))
         dashboard.total_time.setFont(QFont("Segoe UI", 9))
         dashboard.current_time.setAlignment(

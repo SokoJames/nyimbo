@@ -225,6 +225,7 @@ class AudioEngine:
 
         self._samples = None      # float32 np.ndarray, shape (frames, channels)
         self._progressive = None  # optional _ProgressiveAudioData while streaming
+        self._waveform_cache = None  # cached (bins, list[float]) for current track
         self._samplerate = 44100
         self._channels = 2
         self._frame_pos = 0
@@ -344,6 +345,7 @@ class AudioEngine:
             old_prog = self._progressive
             self._progressive = decoded if is_progressive else None
             self._samples = None if is_progressive else samples
+            self._waveform_cache = None
             self._samplerate = samplerate
             self._channels = channels
             self._frame_pos = 0
@@ -529,6 +531,56 @@ class AudioEngine:
         self._visualizer_envelope = envelope
         return levels, beat_level
 
+    def get_waveform_envelope(self, bins: int = 96):
+        """Return a normalized per-bin amplitude envelope (0..1) for the loaded track."""
+        bins = max(16, int(bins))
+        with self._lock:
+            cache = self._waveform_cache
+            if cache is not None and cache[0] == bins:
+                return cache[1]
+            samples, available, decode_done = self._buffer_info_locked()
+            if samples is None or available <= 0:
+                return None
+            # Only finalize cache once full track is decoded
+            total = available if decode_done else max(
+                available,
+                getattr(self._progressive, "estimated_frames", available),
+            )
+            if total <= 0:
+                return None
+            buf = samples[:available]
+
+        # Fast strided mono RMS across each bin (< 3ms even for long tracks)
+        frames_per_bin = max(1, total // bins)
+        stride = max(1, frames_per_bin // 256)
+        raw = np.zeros(bins, dtype=np.float32)
+        for i in range(bins):
+            start = i * frames_per_bin
+            if start >= available:
+                break
+            end = min(available, start + frames_per_bin)
+            if end <= start:
+                continue
+            chunk = buf[start:end:stride]
+            mono = chunk.mean(axis=1) if chunk.ndim > 1 else chunk
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            peak = float(np.max(np.abs(mono)))
+            raw[i] = 0.65 * rms + 0.35 * peak
+
+        max_val = float(np.max(raw))
+        if max_val > 1e-5:
+            # Soft contrast curve so quiet intros and loud choruses both read clearly
+            norm = np.clip(raw / max_val, 0.0, 1.0)
+            norm = np.power(norm, 0.78)
+            envelope = [float(v) for v in norm]
+        else:
+            envelope = [0.0] * bins
+
+        if decode_done:
+            with self._lock:
+                self._waveform_cache = (bins, envelope)
+        return envelope
+
     def get_position(self) -> float:
         with self._lock:
             prog = self._progressive
@@ -551,5 +603,6 @@ class AudioEngine:
             prog = self._progressive
             self._progressive = None
             self._samples = None
+            self._waveform_cache = None
         if prog is not None:
             prog.cancel()

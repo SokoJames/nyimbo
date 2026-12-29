@@ -1,15 +1,17 @@
 import html
+import math
 import re
 
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
     QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider,
-    QToolButton, QComboBox, QDateEdit, QCheckBox, QSizePolicy
+    QToolButton, QComboBox, QDateEdit, QCheckBox, QSizePolicy, QToolTip
 )
-from PyQt6.QtCore import Qt, QSize, QPointF, QDate
+from PyQt6.QtCore import Qt, QSize, QPoint, QPointF, QRectF, QDate, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QFont, QPainter, QPen, QPixmap, QMouseEvent,
+    QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap, QMouseEvent,
+    QRadialGradient,
 )
 from mutagen.id3 import TCON
 from core.utils import app_logo_path, high_quality_cover_pixmap, resource_path
@@ -138,15 +140,289 @@ METADATA_GENRES = list(dict.fromkeys([
 
 
 class SpectrumProgressSlider(ClickableSlider):
-    """Seek bar with live frequency bars and a beat-reactive playhead."""
+    """Seek bar with live frequency bars, beat-reactive playhead, and draggable A-B loop handles."""
+
+    loopRangeChanged = pyqtSignal(float, float, float)
+    loopRangeFinished = pyqtSignal(float, float, str)
+    loopToggleRequested = pyqtSignal(float)
 
     def __init__(self, orientation, parent=None):
         super().__init__(orientation, parent)
         self._spectrum = [0.0] * 48
+        self._waveform = None
         self._beat_level = 0.0
         self._accent = QColor("#404040")
         self._muted = QColor("#555555")
+        self._duration = 0.0
+        self._loop_start_ratio = None
+        self._loop_end_ratio = None
+        self._hovered_handle = None
+        self._dragging_handle = None
+        self._dragging_seek = False
+        self._hover_ratio = None
+        self._swipe_anchor_ratio = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(32)
+
+    def set_duration(self, duration: float):
+        self._duration = max(0.0, float(duration or 0.0))
+
+    def _track_rect(self):
+        return self.contentsRect().adjusted(8, 2, -8, -2)
+
+    def ratio_at_x(self, x: float) -> float:
+        rect = self._track_rect()
+        if rect.width() <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (float(x) - rect.left()) / rect.width()))
+
+    def _ratio_to_x(self, ratio: float) -> float:
+        rect = self._track_rect()
+        return rect.left() + rect.width() * max(0.0, min(1.0, float(ratio)))
+
+    def _min_loop_ratio(self) -> float:
+        if self._duration > 2.0:
+            return min(0.05, 1.0 / self._duration)
+        return 0.015
+
+    @staticmethod
+    def _format_secs(seconds: float) -> str:
+        total = max(0, int(round(float(seconds))))
+        hours, rem = divmod(total, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}:{minutes:02d}:{secs:02d}"
+        return f"{minutes:02d}:{secs:02d}"
+
+    def _hit_test_handle(self, x: float):
+        if self._loop_start_ratio is None:
+            return None
+        hit_radius = 10.0
+        start_x = self._ratio_to_x(self._loop_start_ratio)
+        dist_start = abs(x - start_x)
+        dist_end = (
+            abs(x - self._ratio_to_x(self._loop_end_ratio))
+            if self._loop_end_ratio is not None
+            else float("inf")
+        )
+        if min(dist_start, dist_end) > hit_radius:
+            return None
+        if dist_start < dist_end:
+            return "start"
+        if dist_end < dist_start:
+            return "end"
+        return "start" if x <= start_x else "end"
+
+    def _show_loop_tooltip(self, global_pos: QPoint, active_handle: str | None = None):
+        if self._duration <= 0 or self._loop_start_ratio is None:
+            return
+        start_s = self._loop_start_ratio * self._duration
+        if self._loop_end_ratio is not None and self._loop_end_ratio > self._loop_start_ratio:
+            end_s = self._loop_end_ratio * self._duration
+            span = max(1, int(round(end_s - start_s)))
+            span_txt = f"{span}s" if span < 60 else f"{span // 60}m {span % 60:02d}s"
+            prefix = ""
+            if active_handle == "start":
+                prefix = f"A {self._format_secs(start_s)}  ·  "
+            elif active_handle == "end":
+                prefix = f"B {self._format_secs(end_s)}  ·  "
+            text = (
+                f"{prefix}{self._format_secs(start_s)} – "
+                f"{self._format_secs(end_s)} ({span_txt})"
+            )
+        else:
+            text = f"A {self._format_secs(start_s)}"
+        QToolTip.showText(global_pos + QPoint(0, -34), text, self)
+
+    def _update_dragged_handle(self, x: float, global_pos: QPoint):
+        ratio = self.ratio_at_x(x)
+        min_gap = self._min_loop_ratio()
+        if self._dragging_handle == "start":
+            if self._loop_end_ratio is not None:
+                ratio = min(ratio, max(0.0, self._loop_end_ratio - min_gap))
+            self._loop_start_ratio = ratio
+        elif self._dragging_handle == "end":
+            base = self._loop_start_ratio if self._loop_start_ratio is not None else 0.0
+            ratio = max(ratio, min(1.0, base + min_gap))
+            self._loop_end_ratio = ratio
+        self.update()
+        self._show_loop_tooltip(global_pos, active_handle=self._dragging_handle)
+        if (
+            self._loop_start_ratio is not None
+            and self._loop_end_ratio is not None
+            and self._loop_end_ratio > self._loop_start_ratio
+        ):
+            preview_ratio = (
+                float(self._loop_start_ratio)
+                if self._dragging_handle == "start"
+                else float(self._loop_end_ratio)
+            )
+            self.loopRangeChanged.emit(
+                float(self._loop_start_ratio),
+                float(self._loop_end_ratio),
+                preview_ratio,
+            )
+
+    def _set_value_from_x(self, x: float):
+        ratio = self.ratio_at_x(x)
+        value = int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+        self.setValue(value)
+        return value
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            x = event.position().x()
+            handle = self._hit_test_handle(x)
+            if handle is not None:
+                self._dragging_handle = handle
+                self._hovered_handle = handle
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+                self._update_dragged_handle(x, event.globalPosition().toPoint())
+                event.accept()
+                return
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                anchor = self.ratio_at_x(x)
+                self._swipe_anchor_ratio = anchor
+                self._dragging_handle = "swipe"
+                self._loop_start_ratio = anchor
+                self._loop_end_ratio = None
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+                self.update()
+                self._show_loop_tooltip(event.globalPosition().toPoint(), active_handle="start")
+                event.accept()
+                return
+            self._dragging_seek = True
+            self._hover_ratio = self.ratio_at_x(x)
+            value = self._set_value_from_x(x)
+            self.sliderPressed.emit()
+            self.sliderMoved.emit(value)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        x = event.position().x()
+        if self._dragging_handle in ("start", "end"):
+            self._update_dragged_handle(x, event.globalPosition().toPoint())
+            event.accept()
+            return
+        if self._dragging_handle == "swipe" and self._swipe_anchor_ratio is not None:
+            cur = self.ratio_at_x(x)
+            a, b = (
+                (self._swipe_anchor_ratio, cur)
+                if cur >= self._swipe_anchor_ratio
+                else (cur, self._swipe_anchor_ratio)
+            )
+            self._loop_start_ratio = a
+            if b - a >= self._min_loop_ratio():
+                self._loop_end_ratio = b
+                self.loopRangeChanged.emit(float(a), float(b), float(cur))
+            else:
+                self._loop_end_ratio = None
+            self.update()
+            self._show_loop_tooltip(event.globalPosition().toPoint())
+            event.accept()
+            return
+        if self._dragging_seek:
+            self._hover_ratio = self.ratio_at_x(x)
+            value = self._set_value_from_x(x)
+            self.sliderMoved.emit(value)
+            if self._duration > 0:
+                QToolTip.showText(
+                    event.globalPosition().toPoint() + QPoint(0, -34),
+                    self._format_secs(self._hover_ratio * self._duration),
+                    self,
+                )
+            self.update()
+            event.accept()
+            return
+
+        hovered = self._hit_test_handle(x)
+        new_hover_ratio = self.ratio_at_x(x) if hovered is None else None
+        needs_update = False
+        if hovered != self._hovered_handle:
+            self._hovered_handle = hovered
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor
+                if hovered is not None
+                else Qt.CursorShape.PointingHandCursor
+            )
+            needs_update = True
+        if new_hover_ratio != self._hover_ratio:
+            self._hover_ratio = new_hover_ratio
+            needs_update = True
+        if needs_update:
+            self.update()
+
+        if hovered is not None:
+            self._show_loop_tooltip(event.globalPosition().toPoint(), active_handle=hovered)
+        elif new_hover_ratio is not None and self._duration > 0:
+            QToolTip.showText(
+                event.globalPosition().toPoint() + QPoint(0, -34),
+                self._format_secs(new_hover_ratio * self._duration),
+                self,
+            )
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging_handle is not None:
+            mode = self._dragging_handle
+            self._dragging_handle = None
+            self._swipe_anchor_ratio = None
+            QToolTip.hideText()
+            if (
+                self._loop_start_ratio is not None
+                and self._loop_end_ratio is not None
+                and self._loop_end_ratio > self._loop_start_ratio
+            ):
+                self.loopRangeFinished.emit(
+                    float(self._loop_start_ratio),
+                    float(self._loop_end_ratio),
+                    mode,
+                )
+            hovered = self._hit_test_handle(event.position().x())
+            self._hovered_handle = hovered
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor
+                if hovered is not None
+                else Qt.CursorShape.PointingHandCursor
+            )
+            self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging_seek:
+            self._dragging_seek = False
+            QToolTip.hideText()
+            self.sliderReleased.emit()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            x = event.position().x()
+            if self._hit_test_handle(x) is None:
+                self._dragging_seek = False
+                self.loopToggleRequested.emit(self.ratio_at_x(x))
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def leaveEvent(self, event):
+        changed = False
+        if self._dragging_handle is None and self._hovered_handle is not None:
+            self._hovered_handle = None
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            changed = True
+        if self._hover_ratio is not None and not self._dragging_seek:
+            self._hover_ratio = None
+            changed = True
+        if changed:
+            QToolTip.hideText()
+            self.update()
+        super().leaveEvent(event)
 
     def set_spectrum(self, levels):
         values = [
@@ -185,71 +461,279 @@ class SpectrumProgressSlider(ClickableSlider):
         self._beat_level = 0.0
         self.update()
 
+    def set_waveform(self, envelope):
+        if not envelope:
+            if self._waveform is not None:
+                self._waveform = None
+                self.update()
+            return
+        cleaned = [max(0.0, min(1.0, float(v))) for v in envelope]
+        if cleaned == self._waveform:
+            return
+        self._waveform = cleaned
+        self.update()
+
+    def clear_waveform(self):
+        if self._waveform is not None:
+            self._waveform = None
+            self.update()
+
+    def set_loop_range(self, start_ratio, end_ratio=None):
+        start_val = (
+            max(0.0, min(1.0, float(start_ratio)))
+            if start_ratio is not None
+            else None
+        )
+        end_val = (
+            max(0.0, min(1.0, float(end_ratio)))
+            if end_ratio is not None
+            else None
+        )
+        if (
+            start_val is not None
+            and end_val is not None
+            and end_val <= start_val
+        ):
+            end_val = None
+        if (
+            start_val == self._loop_start_ratio
+            and end_val == self._loop_end_ratio
+        ):
+            return
+        self._loop_start_ratio = start_val
+        self._loop_end_ratio = end_val
+        self.update()
+
+    def clear_loop_range(self):
+        if self._loop_start_ratio is None and self._loop_end_ratio is None:
+            return
+        self._loop_start_ratio = None
+        self._loop_end_ratio = None
+        self.update()
+
+    def _sample_static_waveform(self, count: int) -> list[float] | None:
+        src = self._waveform
+        if not src or count <= 0:
+            return None
+        n = len(src)
+        if n == 1:
+            return [src[0]] * count
+        out = []
+        scale = (n - 1) / max(1, count - 1)
+        for i in range(count):
+            pos = i * scale
+            lo = int(pos)
+            hi = min(n - 1, lo + 1)
+            frac = pos - lo
+            out.append(src[lo] * (1.0 - frac) + src[hi] * frac)
+        return out
+
+    def _sample_live_bars(self, count: int) -> list[float]:
+        """Map live FFT spectrum onto bold, beat-reactive pill bars matching the Bars template."""
+        src = self._spectrum
+        n = len(src)
+        if n == 0 or count <= 0:
+            return [0.0] * max(0, count)
+        half = count // 2
+        max_band = max(1, int(n * 0.85) - 1)
+        beat = max(0.0, min(1.0, float(self._beat_level)))
+        bars = [0.0] * count
+        for step in range(half):
+            frac = step / max(1, half - 1)
+            band_pos = (frac ** 1.15) * max_band
+            lo = int(band_pos)
+            hi = min(n - 1, lo + 1)
+            blend = band_pos - lo
+            val = float(src[lo]) * (1.0 - blend) + float(src[hi]) * blend
+            if val > 0.01:
+                bass_weight = max(0.0, 1.0 - frac * 1.15)
+                val = min(1.0, (val ** 0.85) * (1.0 + beat * 0.48 * bass_weight))
+            val = max(0.0, min(1.0, val))
+            bars[half - 1 - step] = val
+            bars[half + step] = val
+        if count % 2 == 1:
+            bars[count - 1] = bars[count - 2] if count > 1 else 0.0
+        smoothed = [0.0] * count
+        for i in range(count):
+            left = bars[i - 1] if i > 0 else bars[i]
+            right = bars[i + 1] if i + 1 < count else bars[i]
+            smoothed[i] = 0.16 * left + 0.68 * bars[i] + 0.16 * right
+        return smoothed
+
+    def _sample_waveform(self, count: int) -> list[float]:
+        """Combine real track waveform silhouette with live beat-reactive energy."""
+        live = self._sample_live_bars(count)
+        static = self._sample_static_waveform(count)
+        has_live = any(v > 0.015 for v in live) or self._beat_level > 0.02
+        if static is None:
+            return live
+        if not has_live:
+            return static
+        beat = max(0.0, min(1.0, float(self._beat_level)))
+        out = []
+        for s_val, l_val in zip(static, live):
+            # Keep the track's authentic shape while punching smoothly to the live beat
+            blended = s_val * (0.42 + 0.25 * beat) + l_val * 0.68
+            out.append(max(0.0, min(1.0, blended)))
+        return out
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.contentsRect().adjusted(6, 2, -6, -2)
-        center_y = rect.center().y()
+        rect = self._track_rect()
+        if rect.width() <= 4 or rect.height() <= 4:
+            return
+        bottom_y = float(rect.bottom() - 1.5)
+        top_y = float(rect.top() + 1.5)
+        avail_h = max(6.0, bottom_y - top_y)
         progress = (
             (self.value() - self.minimum())
             / max(1, self.maximum() - self.minimum())
         )
-        elapsed_x = rect.left() + round(rect.width() * progress)
+        elapsed_x = rect.left() + rect.width() * progress
 
-        track = QColor(self._muted)
-        track.setAlpha(45)
-        painter.setPen(
-            QPen(
-                track,
-                3,
-                Qt.PenStyle.SolidLine,
-                Qt.PenCapStyle.RoundCap,
+        has_loop_start = self._loop_start_ratio is not None
+        has_loop_range = (
+            has_loop_start
+            and self._loop_end_ratio is not None
+            and self._loop_end_ratio > self._loop_start_ratio
+        )
+        loop_start_x = (
+            rect.left() + rect.width() * self._loop_start_ratio
+            if has_loop_start
+            else None
+        )
+        loop_end_x = (
+            rect.left() + rect.width() * self._loop_end_ratio
+            if has_loop_range
+            else None
+        )
+        hover_x = (
+            rect.left() + rect.width() * self._hover_ratio
+            if self._hover_ratio is not None and self._dragging_handle is None
+            else None
+        )
+
+        # 1. Subtle studio A-B loop region backdrop & rails
+        if has_loop_range:
+            band_grad = QLinearGradient(0.0, top_y, 0.0, bottom_y)
+            top_c = QColor(self._accent)
+            top_c.setAlpha(12)
+            bot_c = QColor(self._accent)
+            bot_c.setAlpha(30)
+            band_grad.setColorAt(0.0, top_c)
+            band_grad.setColorAt(1.0, bot_c)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(band_grad))
+            painter.drawRoundedRect(
+                QRectF(
+                    loop_start_x,
+                    top_y,
+                    max(2.0, loop_end_x - loop_start_x),
+                    avail_h,
+                ),
+                4.0,
+                4.0,
             )
-        )
-        painter.drawLine(rect.left(), center_y, rect.right(), center_y)
+            rail_color = QColor(self._accent)
+            rail_color.setAlpha(120)
+            painter.setPen(QPen(rail_color, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            painter.drawLine(QPointF(loop_start_x, top_y), QPointF(loop_end_x, top_y))
+            painter.drawLine(QPointF(loop_start_x, bottom_y), QPointF(loop_end_x, bottom_y))
 
-        slot_width = rect.width() / max(1, len(self._spectrum))
-        pen_width = max(1.0, slot_width * 0.52)
-        elapsed_color = QColor(self._accent)
-        elapsed_color.setAlpha(245)
-        elapsed_pen = QPen(
-            elapsed_color,
-            pen_width,
-            Qt.PenStyle.SolidLine,
-            Qt.PenCapStyle.SquareCap,
-        )
-        remaining_color = QColor(self._muted)
-        remaining_color.setAlpha(155)
-        remaining_pen = QPen(
-            remaining_color,
-            pen_width,
-            Qt.PenStyle.SolidLine,
-            Qt.PenCapStyle.SquareCap,
-        )
-        half_bar_scale = (rect.height() - 4) * 0.5
-        for index, level in enumerate(self._spectrum):
-            x = rect.left() + (index + 0.5) * slot_width
-            half_height = 1.0 + level * half_bar_scale
-            painter.setPen(elapsed_pen if x <= elapsed_x else remaining_pen)
-            painter.drawLine(
-                QPointF(x, center_y - half_height),
-                QPointF(x, center_y + half_height),
-            )
+        # 2. Bold rounded capsule pills — progress shown purely via bold played waves vs muted unplayed waves
+        bar_count = max(48, min(88, int(rect.width() // 9.5)))
+        if bar_count % 2 == 1:
+            bar_count += 1
+        samples = self._sample_waveform(bar_count)
+        slot_width = rect.width() / max(1, bar_count)
+        bar_w = max(3.2, min(6.0, slot_width * 0.56))
+        bar_radius = bar_w * 0.45
+        min_h = max(3.4, bar_w * 0.78)
+        max_h = max(min_h + 2.0, avail_h - 1.0)
 
-        painter.setPen(QPen(self._accent, 1.5))
-        painter.drawLine(
-            QPointF(elapsed_x, rect.top() + 2),
-            QPointF(elapsed_x, rect.bottom() - 2),
-        )
-
-        pulse_radius = 3 + self._beat_level * 7
-        pulse = QColor(self._accent)
-        pulse.setAlpha(round(25 + self._beat_level * 85))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(pulse)
-        painter.drawEllipse(QPointF(elapsed_x, center_y), pulse_radius, pulse_radius)
-        painter.setBrush(self._accent)
-        painter.drawEllipse(QPointF(elapsed_x, center_y), 2.5, 2.5)
+        for index, level in enumerate(samples):
+            cx = rect.left() + (index + 0.5) * slot_width
+            bar_h = min_h + (max_h - min_h) * level
+            bar_left = cx - bar_w * 0.5
+            bar_right = cx + bar_w * 0.5
+            bar_rect = QRectF(bar_left, bottom_y - bar_h, bar_w, bar_h)
+
+            outside_loop = has_loop_range and (cx < loop_start_x or cx > loop_end_x)
+            if outside_loop:
+                c = QColor(self._muted)
+                c.setAlpha(int(34 + 30 * level))
+                painter.setBrush(c)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+                continue
+
+            bold_c = QColor(self._accent)
+            bold_c.setAlpha(int(210 + 45 * level))
+
+            if hover_x is not None and cx > elapsed_x and cx <= hover_x:
+                rest_c = QColor(self._accent)
+                rest_c.setAlpha(int(105 + 65 * level))
+            else:
+                rest_c = QColor(self._muted)
+                rest_c.setAlpha(int(52 + 52 * level))
+
+            if bar_right <= elapsed_x:
+                painter.setBrush(bold_c)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+            elif bar_left >= elapsed_x:
+                painter.setBrush(rest_c)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+            else:
+                # Sub-bar smooth transition right across the active pill
+                painter.setBrush(rest_c)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+                painter.save()
+                painter.setClipRect(QRectF(bar_left, top_y, max(0.0, elapsed_x - bar_left), avail_h + 2.0))
+                painter.setBrush(bold_c)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+                painter.restore()
+
+        # 3. Crafted slim trimmer handles for A and B
+        if has_loop_start:
+            is_light_accent = self._accent.lightness() > 140
+            grip_color = QColor("#181818") if is_light_accent else QColor("#ffffff")
+            outline_color = QColor(0, 0, 0, 120) if is_light_accent else QColor(255, 255, 255, 140)
+            handle_h = max(14.0, avail_h)
+            handle_y = top_y
+
+            def _draw_handle(hx: float, active: bool):
+                w = 8.0 if active else 6.0
+                painter.setPen(QPen(outline_color, 1.0))
+                painter.setBrush(self._accent)
+                painter.drawRoundedRect(
+                    QRectF(hx - w * 0.5, handle_y, w, handle_h),
+                    3.0,
+                    3.0,
+                )
+                painter.setPen(
+                    QPen(
+                        grip_color,
+                        1.2,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                    )
+                )
+                grip_pad = max(4.5, handle_h * 0.30)
+                painter.drawLine(
+                    QPointF(hx, handle_y + grip_pad),
+                    QPointF(hx, handle_y + handle_h - grip_pad),
+                )
+
+            _draw_handle(
+                loop_start_x,
+                self._hovered_handle == "start" or self._dragging_handle == "start",
+            )
+            if has_loop_range:
+                _draw_handle(
+                    loop_end_x,
+                    self._hovered_handle == "end" or self._dragging_handle == "end",
+                )
 
 
 class DashboardPanel:
@@ -358,6 +842,28 @@ class DashboardPanel:
         self.progress_slider.sliderPressed.connect(self.parent.on_slider_pressed)
         self.progress_slider.sliderMoved.connect(self.parent.on_slider_moved)
         self.progress_slider.sliderReleased.connect(self.parent.on_slider_released)
+        if hasattr(self.parent, "on_timeline_loop_changed"):
+            self.progress_slider.loopRangeChanged.connect(
+                self.parent.on_timeline_loop_changed
+            )
+        if hasattr(self.parent, "on_timeline_loop_finished"):
+            self.progress_slider.loopRangeFinished.connect(
+                self.parent.on_timeline_loop_finished
+            )
+        if hasattr(self.parent, "on_timeline_loop_toggle"):
+            self.progress_slider.loopToggleRequested.connect(
+                self.parent.on_timeline_loop_toggle
+            )
+        if hasattr(self.parent, "show_loop_section_context_menu"):
+            self.progress_slider.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu
+            )
+            self.progress_slider.customContextMenuRequested.connect(
+                lambda pos: self.parent.show_loop_section_context_menu(
+                    self.progress_slider.mapToGlobal(pos),
+                    click_ratio=self.progress_slider.ratio_at_x(pos.x()),
+                )
+            )
         
         self.total_time = QLabel("00:00")
         self.total_time.setFont(QFont("Segoe UI", 9))

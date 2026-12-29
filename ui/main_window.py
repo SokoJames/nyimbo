@@ -59,6 +59,7 @@ from ui.floating_video import FloatingVideoWindow
 from ui.about_dialog import AboutPage
 from ui.metadata_prompt import MetadataPrompt
 from ui.lyrics_sync_dialog import LyricsSyncDialog, LyricsTimingDialog
+from ui.loop_section_dialog import LoopSectionDialog, format_timestamp
 from ui.floating_lyrics import FloatingLyrics
 from ui.equalizer_panel import EqualizerPanel
 from ui.youtube_upload_dialog import YouTubeUploadDialog
@@ -107,6 +108,10 @@ class MainWindow(QMainWindow):
         self.current_cover_data = None
         self.repeat_mode = 0
         self.shuffle_mode = False
+        self._loop_start = None
+        self._loop_end = None
+        self._loop_adjusting = False
+        self._last_loop_preview_seek = 0.0
         self.seek_pending = None
         self._lyrics_worker = None
         self._lyrics_workers = set()
@@ -342,6 +347,29 @@ class MainWindow(QMainWindow):
         next_song_action.setShortcut("N")
         next_song_action.triggered.connect(self.next_song)
         playback_menu.addAction(next_song_action)
+
+        playback_menu.addSeparator()
+
+        self.loop_section_action = QAction("Toggle Section Loop (A-B)", playback_menu)
+        self.loop_section_action.setShortcut("Ctrl+B")
+        self.loop_section_action.triggered.connect(self.toggle_loop_section)
+        playback_menu.addAction(self.loop_section_action)
+
+        self.set_loop_a_action = QAction("Set Loop Start (A)", playback_menu)
+        self.set_loop_a_action.setShortcut("Ctrl+[")
+        self.set_loop_a_action.triggered.connect(self.set_loop_start_now)
+        playback_menu.addAction(self.set_loop_a_action)
+
+        self.set_loop_b_action = QAction("Set Loop End (B)", playback_menu)
+        self.set_loop_b_action.setShortcut("Ctrl+]")
+        self.set_loop_b_action.triggered.connect(self.set_loop_end_now)
+        playback_menu.addAction(self.set_loop_b_action)
+
+        self.clear_loop_action = QAction("Clear Section Loop", playback_menu)
+        self.clear_loop_action.setShortcut("Ctrl+Shift+B")
+        self.clear_loop_action.setEnabled(False)
+        self.clear_loop_action.triggered.connect(lambda: self.clear_loop_section())
+        playback_menu.addAction(self.clear_loop_action)
         
         view_menu = menubar.addMenu("View")
         
@@ -880,6 +908,7 @@ class MainWindow(QMainWindow):
             QToolButton#playerPlayBtn {{ color: {text}; background: transparent; border: none; border-radius: 4px; padding: 0px; outline: none; }}
             QToolButton#playerPlayBtn:hover {{ background-color: {hover}; color: {text}; }}
             QToolButton#playerPlayBtn:pressed {{ background-color: {hover}; color: {text}; }}
+            QToolTip {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 5px; padding: 4px 8px; font-size: 11px; }}
             QSlider#playerVolumeSlider::groove:horizontal {{ height: 3px; background: {border}; border-radius: 1px; }}
             QSlider#playerVolumeSlider::handle:horizontal {{ background: {accent}; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }}
             QSlider#playerVolumeSlider::sub-page:horizontal {{ background: {accent}; border-radius: 1px; }}
@@ -1014,6 +1043,7 @@ class MainWindow(QMainWindow):
         
         self._update_repeat_style()
         self._update_shuffle_style()
+        self._update_loop_section_ui()
     
     def toggle_theme(self):
         self.dark_mode = not self.dark_mode
@@ -1062,6 +1092,360 @@ class MainWindow(QMainWindow):
         self._shuffle_bag = []
         self.header.shuffle_btn.setToolTip(f"Shuffle: {'On' if self.shuffle_mode else 'Off'}")
         self._update_shuffle_style()
+
+    def _get_current_duration(self):
+        if self._audio_loaded and self.audio.duration > 0:
+            return float(self.audio.duration)
+        if self._is_video_mode and self.video_engine.duration > 0:
+            return float(self.video_engine.duration)
+        return 0.0
+
+    def _get_current_position(self):
+        if self.seek_pending is not None and not self._is_media_playing():
+            return max(0.0, float(self.seek_pending))
+        if self._is_video_mode:
+            return max(0.0, float(self.video_engine.get_position()))
+        if self._audio_loaded:
+            return max(0.0, float(self.audio.get_position()))
+        return 0.0
+
+    def _has_active_section_loop(self):
+        return (
+            self._loop_start is not None
+            and self._loop_end is not None
+            and self._loop_end > self._loop_start
+        )
+
+    def _seek_to_position(self, target_seconds, *, start_if_paused=False):
+        duration = self._get_current_duration()
+        target = max(0.0, float(target_seconds))
+        if duration > 0:
+            target = min(target, duration)
+
+        is_playing = self._is_media_playing()
+        if is_playing:
+            self.seek_pending = None
+            if self._is_video_mode:
+                self.video_engine.seek(target)
+                if self._audio_loaded:
+                    self.audio.seek(target)
+            elif self._audio_loaded:
+                self.audio.seek(target)
+            if not self.timer.isActive():
+                self.timer.start()
+            self.header.set_play_icon(self.header.icon("pause.png"))
+            self._sync_taskbar_playback_state(True)
+        else:
+            self.seek_pending = target
+            if start_if_paused and (self._is_video_mode or self.audio.file_path):
+                self.toggle_playback()
+
+        m, s = divmod(int(target), 60)
+        current_text = f"{m:02d}:{s:02d}"
+        self._last_current_time_text = current_text
+        self.dashboard.current_time.setText(current_text)
+        if duration > 0:
+            slider_value = int((target / duration) * 1000)
+            self._last_slider_value = slider_value
+            self.dashboard.progress_slider.blockSignals(True)
+            self.dashboard.progress_slider.setValue(slider_value)
+            self.dashboard.progress_slider.blockSignals(False)
+
+    def _update_loop_section_ui(self):
+        duration = self._get_current_duration()
+        self.dashboard.progress_slider.set_duration(duration)
+        start = self._loop_start
+        end = self._loop_end
+
+        if duration > 0 and start is not None:
+            start_ratio = max(0.0, min(1.0, start / duration))
+            end_ratio = (
+                max(0.0, min(1.0, end / duration))
+                if end is not None and end > start
+                else None
+            )
+            self.dashboard.progress_slider.set_loop_range(start_ratio, end_ratio)
+        else:
+            self.dashboard.progress_slider.clear_loop_range()
+
+        clear_action = getattr(self, "clear_loop_action", None)
+        if clear_action is not None:
+            clear_action.setEnabled(start is not None or end is not None)
+
+    def toggle_loop_section(self, anchor_seconds=None):
+        if self._loop_start is not None or self._loop_end is not None:
+            self.clear_loop_section()
+            return False
+
+        duration = self._get_current_duration()
+        if duration <= 0:
+            return False
+
+        pos = (
+            max(0.0, min(duration, float(anchor_seconds)))
+            if anchor_seconds is not None
+            else self._get_current_position()
+        )
+        span = min(30.0, max(5.0, duration * 0.25))
+        if duration <= 5.0:
+            start = 0.0
+            end = duration
+        elif anchor_seconds is not None or pos >= 1.0:
+            start = min(pos, max(0.0, duration - span))
+            end = min(duration, start + span)
+        else:
+            start = duration * 0.25
+            end = min(duration, max(start + 5.0, duration * 0.55))
+
+        return self.set_loop_section(
+            start,
+            end,
+            jump_to_start=True,
+            start_playback=True,
+        )
+
+    def on_timeline_loop_toggle(self, ratio):
+        duration = self._get_current_duration()
+        if duration <= 0:
+            return
+        if self._loop_start is not None or self._loop_end is not None:
+            self.clear_loop_section()
+            return
+        anchor = max(0.0, min(duration, float(ratio) * duration))
+        self.toggle_loop_section(anchor_seconds=anchor)
+
+    def on_timeline_loop_changed(self, start_ratio, end_ratio, preview_ratio=None):
+        duration = self._get_current_duration()
+        if duration <= 0 or end_ratio <= start_ratio:
+            return
+        self._loop_adjusting = True
+        self._loop_start = max(0.0, min(duration, float(start_ratio) * duration))
+        self._loop_end = max(0.0, min(duration, float(end_ratio) * duration))
+        self._update_loop_section_ui()
+
+        target_ratio = start_ratio if preview_ratio is None else preview_ratio
+        preview_sec = max(0.0, min(max(0.0, duration - 0.35), float(target_ratio) * duration))
+        now = time.monotonic()
+        if (
+            self._last_loop_preview_seek == 0.0
+            or (now - self._last_loop_preview_seek) >= 0.11
+        ):
+            self._last_loop_preview_seek = now
+            self._seek_to_position(preview_sec, start_if_paused=True)
+
+    def on_timeline_loop_finished(self, start_ratio, end_ratio, mode):
+        self._loop_adjusting = False
+        self._last_loop_preview_seek = 0.0
+        duration = self._get_current_duration()
+        if duration <= 0 or end_ratio <= start_ratio:
+            return
+        start = max(0.0, min(duration, float(start_ratio) * duration))
+        end = max(0.0, min(duration, float(end_ratio) * duration))
+        if end <= start:
+            return
+        self._loop_start = start
+        self._loop_end = end
+        self._update_loop_section_ui()
+
+        self._seek_to_position(start, start_if_paused=True)
+
+        self._show_status_message(
+            f"Looping {format_timestamp(start)} – {format_timestamp(end)}",
+            5000,
+        )
+
+    def set_loop_start_at(self, seconds):
+        duration = self._get_current_duration()
+        if duration <= 0:
+            return False
+        pos = max(0.0, min(duration, float(seconds)))
+        if self._loop_end is not None and pos < self._loop_end:
+            return self.set_loop_section(
+                pos, self._loop_end, jump_to_start=True, start_playback=True
+            )
+        # If B wasn't set or is before new A, create a ready-to-drag window starting at pos
+        span = min(30.0, max(5.0, duration * 0.2))
+        if pos + 1.0 < duration:
+            return self.set_loop_section(
+                pos,
+                min(duration, pos + span),
+                jump_to_start=True,
+                start_playback=True,
+            )
+        self._loop_start = pos
+        self._loop_end = None
+        self._update_loop_section_ui()
+        return True
+
+    def set_loop_end_at(self, seconds):
+        duration = self._get_current_duration()
+        if duration <= 0:
+            return False
+        pos = max(0.0, min(duration, float(seconds)))
+        start = self._loop_start if self._loop_start is not None else max(0.0, pos - min(30.0, max(5.0, duration * 0.2)))
+        if pos <= start:
+            start = max(0.0, pos - min(15.0, pos))
+        if pos <= start:
+            return False
+        return self.set_loop_section(
+            start, pos, jump_to_start=True, start_playback=True
+        )
+
+    def set_loop_section(
+        self,
+        start_sec,
+        end_sec,
+        *,
+        jump_to_start=True,
+        start_playback=False,
+    ):
+        start = max(0.0, float(start_sec))
+        end = max(0.0, float(end_sec))
+        duration = self._get_current_duration()
+        if duration > 0:
+            end = min(end, duration)
+        if end <= start:
+            return False
+
+        self._loop_start = start
+        self._loop_end = end
+        self._update_loop_section_ui()
+
+        if jump_to_start:
+            pos = self._get_current_position()
+            if pos < start or pos >= end - 0.1 or (start_playback and not self._is_media_playing()):
+                self._seek_to_position(start, start_if_paused=start_playback)
+        elif start_playback and not self._is_media_playing():
+            self.toggle_playback()
+
+        self._show_status_message(
+            f"Looping {format_timestamp(start)} – {format_timestamp(end)}",
+            5000,
+        )
+        return True
+
+    def set_loop_start_now(self):
+        if not (self._current_media_path or self._audio_loaded or self._is_video_mode):
+            return False
+        pos = self._get_current_position()
+        if self._loop_end is not None and pos < self._loop_end:
+            return self.set_loop_section(pos, self._loop_end, jump_to_start=False)
+        self._loop_start = pos
+        self._loop_end = None
+        self._update_loop_section_ui()
+        self._show_status_message(
+            f"Loop Start (A) set at {format_timestamp(pos)}",
+            4000,
+        )
+        return True
+
+    def set_loop_end_now(self):
+        if not (self._current_media_path or self._audio_loaded or self._is_video_mode):
+            return False
+        pos = self._get_current_position()
+        start = self._loop_start if self._loop_start is not None else 0.0
+        if pos <= start:
+            self._show_status_message(
+                "Loop End (B) must be after Start (A).",
+                4000,
+            )
+            return False
+        return self.set_loop_section(start, pos, jump_to_start=True)
+
+    def clear_loop_section(self, silent=False):
+        had_loop = self._loop_start is not None or self._loop_end is not None
+        self._loop_start = None
+        self._loop_end = None
+        self._loop_adjusting = False
+        self._last_loop_preview_seek = 0.0
+        self._update_loop_section_ui()
+        if had_loop and not silent:
+            self._show_status_message("Section loop cleared.", 3000)
+
+    def show_loop_section_dialog(self):
+        if not (self._current_media_path or self._audio_loaded or self._is_video_mode):
+            QMessageBox.information(
+                self,
+                "Loop Section",
+                "Load a song or video first to repeat a section.",
+            )
+            return
+
+        dialog_parent = (
+            self._floating_video_window
+            if self._floating_video_window is not None
+            and self._floating_video_window.isVisible()
+            else self
+        )
+        dialog = LoopSectionDialog(
+            dialog_parent,
+            track_title=self.dashboard.title_label.text(),
+            duration=self._get_current_duration(),
+            get_current_position=self._get_current_position,
+            initial_start=self._loop_start,
+            initial_end=self._loop_end,
+            dark_mode=self.dark_mode,
+        )
+        try:
+            result = dialog.exec()
+        finally:
+            if hasattr(self, "video_widget"):
+                self.video_widget._sync_video_overlays()
+
+        if result != LoopSectionDialog.DialogCode.Accepted:
+            return
+        if dialog.clear_requested:
+            self.clear_loop_section()
+            return
+        if dialog.start_seconds is not None and dialog.end_seconds is not None:
+            self.set_loop_section(
+                dialog.start_seconds,
+                dialog.end_seconds,
+                jump_to_start=True,
+                start_playback=True,
+            )
+
+    def show_loop_section_context_menu(self, global_pos, click_ratio=None):
+        menu = QMenu(self)
+        duration = self._get_current_duration()
+        has_media = bool(
+            (self._current_media_path or self._audio_loaded or self._is_video_mode)
+            and duration > 0
+        )
+        has_loop = self._loop_start is not None or self._loop_end is not None
+
+        if has_loop:
+            clear_act = menu.addAction("Remove Section Loop")
+            clear_act.triggered.connect(lambda: self.clear_loop_section())
+            menu.addSeparator()
+        elif click_ratio is not None and has_media:
+            click_secs = max(0.0, min(duration, float(click_ratio) * duration))
+            add_act = menu.addAction(
+                f"Loop Section from {format_timestamp(click_secs)}"
+            )
+            add_act.triggered.connect(
+                lambda: self.toggle_loop_section(anchor_seconds=click_secs)
+            )
+            menu.addSeparator()
+
+        if click_ratio is not None and has_media:
+            click_secs = max(0.0, min(duration, float(click_ratio) * duration))
+            ts = format_timestamp(click_secs)
+            set_a_act = menu.addAction(f"Set Start (A) at {ts}")
+            set_a_act.triggered.connect(lambda: self.set_loop_start_at(click_secs))
+
+            set_b_act = menu.addAction(f"Set End (B) at {ts}")
+            set_b_act.triggered.connect(lambda: self.set_loop_end_at(click_secs))
+        else:
+            set_a_act = menu.addAction("Set Start (A) Here")
+            set_a_act.setEnabled(has_media)
+            set_a_act.triggered.connect(self.set_loop_start_now)
+
+            set_b_act = menu.addAction("Set End (B) Here")
+            set_b_act.setEnabled(has_media)
+            set_b_act.triggered.connect(self.set_loop_end_now)
+
+        menu.exec(global_pos)
 
     def on_playlist_changed(self):
         self._shuffle_bag = []
@@ -2517,6 +2901,7 @@ class MainWindow(QMainWindow):
     def _on_video_duration_changed(self, duration):
         minutes, seconds = divmod(int(duration), 60)
         self.dashboard.total_time.setText(f"{minutes:02d}:{seconds:02d}")
+        self._update_loop_section_ui()
 
     def _on_video_error(self, message):
         self.statusbar.showMessage(f"Video playback error: {message}")
@@ -2569,6 +2954,7 @@ class MainWindow(QMainWindow):
         self._sync_offset = 0.0
         self._song_finish_guard = False
         self.seek_pending = None
+        self.clear_loop_section(silent=True)
         self.new_cover_data = None
         self.lyrics_engine.lyrics = []
         self.lyrics_engine.word_timings = []
@@ -2592,6 +2978,7 @@ class MainWindow(QMainWindow):
         self._last_current_time_text = "00:00"
         self._last_slider_value = 0
         self.dashboard.progress_slider.clear_spectrum()
+        self.dashboard.progress_slider.clear_waveform()
         self.dashboard.template_stage.clear_audio_levels()
         self.header.set_play_icon(self.header.icon("play.png"))
         self._sync_taskbar_playback_state(False)
@@ -2717,6 +3104,8 @@ class MainWindow(QMainWindow):
         dm, ds = divmod(int(duration), 60)
         self.dashboard.total_time.setText(f"{dm:02d}:{ds:02d}")
         self._last_total_time_text = f"{dm:02d}:{ds:02d}"
+        self.dashboard.progress_slider.set_duration(duration)
+        self._refresh_timeline_waveform(self._audio_load_generation)
 
         # Restore saved playback position if this load came from session restore.
         restore_pos = 0.0
@@ -3373,6 +3762,7 @@ class MainWindow(QMainWindow):
         self.floating_lyrics.hide()
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.progress_slider.clear_spectrum()
+        self.dashboard.progress_slider.clear_waveform()
         self.dashboard.template_stage.clear_audio_levels()
         self.dashboard.current_time.setText("00:00")
         self._last_current_time_text = "00:00"
@@ -3381,6 +3771,7 @@ class MainWindow(QMainWindow):
         self.dashboard.set_next_lyric("")
         self.seek_pending = None
         self._pending_restore_position = None
+        self.clear_loop_section(silent=True)
         self.settings.setValue("playback/position", 0.0)
         self.video_widget.clear()
         self.content_stack.setCurrentIndex(0)
@@ -3422,19 +3813,23 @@ class MainWindow(QMainWindow):
     
     def on_slider_released(self):
         if self.seek_pending is not None:
-            # Seek both audio and video to the same position
-            if self._is_video_mode:
-                self.video_engine.seek(self.seek_pending)
-                if self._audio_loaded:
+            is_playing = self._is_media_playing()
+            if is_playing:
+                # Seek both audio and video to the same position while playing
+                if self._is_video_mode:
+                    self.video_engine.seek(self.seek_pending)
+                    if self._audio_loaded:
+                        self.audio.seek(self.seek_pending)
+                elif self._audio_loaded:
                     self.audio.seek(self.seek_pending)
-            elif self._audio_loaded:
-                self.audio.seek(self.seek_pending)
-            
-            # If paused, keep the position for when playback resumes
-            if not self.video_engine.is_playing and not self.audio.is_playing:
-                pass  # Keep self.seek_pending for resume
-            else:
                 self.seek_pending = None
+                if not self.timer.isActive():
+                    self.timer.start()
+                self.header.set_play_icon(self.header.icon("pause.png"))
+                self._sync_taskbar_playback_state(True)
+            elif self._is_video_mode:
+                # Preview video frame while paused, keeping seek_pending for resume
+                self.video_engine.seek(self.seek_pending)
     
     def change_volume(self, value):
         self.audio.set_volume(value / 100)
@@ -3452,6 +3847,25 @@ class MainWindow(QMainWindow):
         self.dashboard.set_lyric_font_size(size)
         self.settings.setValue("lyrics/font_size", size)
     
+    def _refresh_timeline_waveform(self, expected_generation=None, attempt=0):
+        if (
+            expected_generation is not None
+            and expected_generation != self._audio_load_generation
+        ):
+            return
+        if not self._audio_loaded:
+            return
+        envelope = self.audio.get_waveform_envelope(bins=96)
+        if envelope:
+            self.dashboard.progress_slider.set_waveform(envelope)
+        prog = getattr(self.audio, "_progressive", None)
+        if prog is not None and not prog.done and attempt < 12:
+            gen = self._audio_load_generation
+            QTimer.singleShot(
+                300,
+                lambda g=gen, a=attempt + 1: self._refresh_timeline_waveform(g, a),
+            )
+
     def _on_video_finished(self):
         self._on_song_finished()
 
@@ -3487,6 +3901,24 @@ class MainWindow(QMainWindow):
             if not self.audio.is_playing:
                 return
             pos = self.audio.get_position()
+
+        # Enforce active A-B section loop (paused while user is actively dragging A/B handles)
+        loop_start = getattr(self, "_loop_start", None)
+        loop_end = getattr(self, "_loop_end", None)
+        if (
+            not getattr(self, "_loop_adjusting", False)
+            and loop_start is not None
+            and loop_end is not None
+            and loop_end > loop_start
+            and pos >= loop_end - 0.04
+        ):
+            if self._is_video_mode:
+                self.video_engine.seek(loop_start)
+                if self._audio_loaded:
+                    self.audio.seek(loop_start)
+            elif self._audio_loaded:
+                self.audio.seek(loop_start)
+            pos = loop_start
 
         # Check if song finished
         if self._audio_loaded and not self.audio.is_busy() and pos > 0.2:
@@ -3580,6 +4012,8 @@ class MainWindow(QMainWindow):
         if self._lyrics_sync_active:
             self._lyrics_sync_song_finished = True
             return
+        if getattr(self, "_loop_adjusting", False):
+            return
         if self._song_finish_guard:
             return
         self._song_finish_guard = True
@@ -3616,6 +4050,24 @@ class MainWindow(QMainWindow):
                         self.video_recorder.cleanup()
                     if hasattr(self, "statusBar"):
                         self.statusBar().showMessage("Recording export canceled.", 10000)
+
+        loop_start = getattr(self, "_loop_start", None)
+        loop_end = getattr(self, "_loop_end", None)
+        if (
+            loop_start is not None
+            and loop_end is not None
+            and loop_end > loop_start
+        ):
+            self._song_finish_guard = False
+            if self._is_video_mode:
+                self.video_engine.seek(loop_start)
+                if self._audio_loaded:
+                    self.audio.seek(loop_start)
+                self.video_engine.play()
+            elif self._audio_loaded:
+                self.audio.seek(loop_start)
+            self.timer.start()
+            return
 
         if self.repeat_mode == 1:
             self._song_finish_guard = False
