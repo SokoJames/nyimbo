@@ -603,6 +603,21 @@ select {
   color: var(--text-strong);
 }
 
+.dl-total-bar {
+  max-width: 880px;
+  margin: 26px auto 0;
+  display: flex;
+  justify-content: center;
+}
+
+.dl-total-bar[hidden] {
+  display: none;
+}
+
+.dl-total-bar .total-readout {
+  margin-left: 0;
+}
+
 .unavailable {
   padding: 13px 16px;
   border-radius: 999px;

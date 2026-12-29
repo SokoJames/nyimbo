@@ -2,6 +2,22 @@
   "use strict";
 
   const PAGE = document.body.dataset.page || "downloads";
+  const ASSET_BASE = document.body.dataset.base || ".";
+  const IS_FILE_PROTOCOL = window.location.protocol === "file:";
+
+  if (IS_FILE_PROTOCOL) {
+    // Local file:// browsing cannot auto-resolve directory URLs to index.html
+    document.querySelectorAll('a[href$="/"]').forEach((link) => {
+      const href = link.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href)) {
+        link.setAttribute("href", `${href}index.html`);
+      }
+    });
+  } else if (/\/index\.html$/i.test(window.location.pathname) && window.history?.replaceState) {
+    // Keep clean extensionless URLs on GitHub Pages / HTTP servers
+    const cleanPath = window.location.pathname.replace(/\/index\.html$/i, "/");
+    window.history.replaceState(null, "", cleanPath + window.location.search + window.location.hash);
+  }
 
   const CONFIG = {
     owner: "sokojames",
@@ -10,10 +26,9 @@
     perPage: 100,
     maxPages: 10,
     cacheTtlMs: 5 * 60 * 1000,
-    cacheKey: "nyimbo_releases_cache_v6",
+    cacheKey: "nyimbo_releases_cache_v7",
     themeKey: "nyimbo_site_theme_v3",
     soundKey: "nyimbo_home_sound_v1",
-    dismissKey: "nyimbo_announce_dismissed_v1",
   };
 
   const state = {
@@ -22,6 +37,7 @@
     tagFilter: "all",
     osFilter: "all",
     lightboxIndex: 0,
+    announceDismissed: false,
   };
 
   const numFmt = new Intl.NumberFormat();
@@ -62,7 +78,9 @@
 
   function applyLogos() {
     const holiday = isHolidaySeason();
-    const src = holiday ? "./assets/logo-holiday.png" : "./assets/logo.png";
+    const src = holiday
+      ? `${ASSET_BASE}/assets/logo-holiday.png`
+      : `${ASSET_BASE}/assets/logo.png`;
     const cls = holiday ? "is-holiday" : "is-regular";
 
     const brandLogo = byId("brandLogo");
@@ -314,9 +332,18 @@
 
   function getLatest(releases) {
     if (!releases.length) return null;
-    const stable = releases.filter((r) => !r.prerelease);
-    const pool = stable.length ? stable : releases;
-    return [...pool].sort((a, b) => b.publishedMs - a.publishedMs)[0];
+    return [...releases].sort((a, b) => b.publishedMs - a.publishedMs)[0];
+  }
+
+  function getLatestForPlatform(releases, platform) {
+    const sorted = [...releases].sort((a, b) => b.publishedMs - a.publishedMs);
+    for (const rel of sorted) {
+      const matching = rel.assets.filter((a) => a.platform === platform);
+      if (matching.length) {
+        return { release: rel, assets: matching };
+      }
+    }
+    return { release: sorted[0] || null, assets: [] };
   }
 
   /* ---------------- GitHub Fetch + Cache ---------------- */
@@ -384,7 +411,7 @@
     const link = byId("announceText");
     if (!bar || !link) return;
     const latest = getLatest(state.releases);
-    if (!latest || !latest.tag || storageGet(CONFIG.dismissKey) === latest.tag) {
+    if (!latest || !latest.tag || state.announceDismissed) {
       bar.hidden = true;
       return;
     }
@@ -445,34 +472,46 @@
 
   function renderDownloads() {
     const latest = getLatest(state.releases);
-    const tag = latest ? latest.tag : "";
-    const assets = latest ? latest.assets : [];
+    const winPick = getLatestForPlatform(state.releases, "Windows");
+    const linuxPick = getLatestForPlatform(state.releases, "Linux");
+    const grandTotal = state.releases.reduce((s, r) => s + r.totalDownloads, 0);
 
     renderOsCard({
-      assets: assets.filter((a) => a.platform === "Windows"),
+      assets: winPick.assets,
       emblemEl: byId("winEmblem"),
       metaEl: byId("winMeta"),
       verEl: byId("winVersion"),
       actionsEl: byId("winActions"),
       footEl: byId("winFoot"),
-      tag,
+      tag: winPick.release ? winPick.release.tag : "",
       fallbackKey: "windows",
     });
 
     renderOsCard({
-      assets: assets.filter((a) => a.platform === "Linux"),
+      assets: linuxPick.assets,
       emblemEl: byId("linuxEmblem"),
       titleEl: byId("linuxTitle"),
       metaEl: byId("linuxMeta"),
       verEl: byId("linuxVersion"),
       actionsEl: byId("linuxActions"),
       footEl: byId("linuxFoot"),
-      tag,
+      tag: linuxPick.release ? linuxPick.release.tag : "",
       fallbackKey: "linux",
     });
 
+    const totalBar = byId("homeTotalBar");
+    const totalEl = byId("homeTotalDownloads");
+    if (totalBar && totalEl) {
+      if (state.releases.length) {
+        totalEl.textContent = numFmt.format(grandTotal);
+        totalBar.hidden = false;
+      } else {
+        totalBar.hidden = true;
+      }
+    }
+
     const extra = byId("otherLatestAssets");
-    const others = assets.filter((a) => a.platform === "Other");
+    const others = latest ? latest.assets.filter((a) => a.platform === "Other") : [];
     if (extra) {
       if (others.length) {
         extra.hidden = false;
@@ -739,8 +778,8 @@
     byId("announceClose")?.addEventListener("click", () => {
       const bar = byId("announceBar");
       if (!bar) return;
+      state.announceDismissed = true;
       bar.hidden = true;
-      if (bar.dataset.tag) storageSet(CONFIG.dismissKey, bar.dataset.tag);
     });
 
     byId("themeToggle")?.addEventListener("click", () => {
