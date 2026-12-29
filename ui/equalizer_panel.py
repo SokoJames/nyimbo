@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QComboBox,
-    QPushButton, QCheckBox, QSizePolicy
+    QPushButton, QCheckBox, QSizePolicy, QWidget
 )
 from PyQt6.QtCore import Qt
 
@@ -32,7 +32,19 @@ class EqualizerPanel:
     def _build(self):
         page = QFrame()
         page.setObjectName("equalizerPage")
-        layout = QVBoxLayout(page)
+        outer = QHBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        container = QWidget(page)
+        container.setMaximumWidth(900)
+        container.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        outer.addWidget(container)
+
+        layout = QVBoxLayout(container)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(16)
 

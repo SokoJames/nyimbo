@@ -250,6 +250,45 @@ def _extract_embedded_cover_bytes(file_path):
     return None
 
 
+def update_media_library_cache_entry(file_path, record=None):
+    """Update or insert one track's metadata entry in the persistent library cache."""
+    if not file_path or not os.path.isfile(file_path):
+        return None
+    abs_path = os.path.abspath(file_path)
+    rec = record if record is not None else read_media_record(abs_path)
+    try:
+        st = os.stat(abs_path)
+        cache = load_media_library_cache()
+        norm_key = os.path.normcase(abs_path)
+        cache[norm_key] = {
+            "mtime_ns": getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+            "size": st.st_size,
+            "record": rec,
+        }
+        save_media_library_cache(cache)
+    except OSError:
+        pass
+    return rec
+
+
+def invalidate_album_cover_cache(song_paths, album_key=""):
+    """Remove any cached extracted cover image for an album so edits show immediately."""
+    import hashlib
+
+    cache_dir = _cover_cache_dir()
+    digest_src = album_key or "|".join((song_paths or ())[:3])
+    if not digest_src:
+        return
+    cache_stem = hashlib.sha1(digest_src.encode("utf-8", errors="ignore")).hexdigest()
+    for ext in (".jpg", ".png", ".webp", ".bmp"):
+        cached_path = os.path.join(cache_dir, cache_stem + ext)
+        try:
+            if os.path.isfile(cached_path):
+                os.remove(cached_path)
+        except OSError:
+            pass
+
+
 def extract_and_cache_album_cover(song_paths, album_key=""):
     """Resolve an album cover (folder image or embedded tag) with disk caching."""
     import hashlib
@@ -386,16 +425,16 @@ def read_media_record(file_path):
     except (OSError, MutagenError, ValueError, TypeError):
         return record
     tags = media.tags if media is not None else None
-    title_tag = _first_tag(tags, "title")
-    artist_tag = _first_tag(tags, "artist")
-    raw_album_tag = _first_tag(tags, "album")
+    title_tag = _first_tag(tags, "title", "TIT2")
+    artist_tag = _first_tag(tags, "artist", "TPE1")
+    raw_album_tag = _first_tag(tags, "album", "TALB")
     album_artist_tag = _first_tag(
-        tags, "albumartist", "album artist", "album_artist"
+        tags, "albumartist", "album artist", "album_artist", "TPE2"
     )
 
     album_name, album_disc = split_album_disc_name(raw_album_tag)
-    track_number = _track_number(_first_tag(tags, "tracknumber", "track"))
-    disc_number = _track_number(_first_tag(tags, "discnumber", "disc"))
+    track_number = _track_number(_first_tag(tags, "tracknumber", "track", "TRCK"))
+    disc_number = _track_number(_first_tag(tags, "discnumber", "disc", "TPOS"))
     if disc_number <= 0 and album_disc > 0:
         disc_number = album_disc
     if disc_number <= 0:

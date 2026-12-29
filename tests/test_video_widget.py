@@ -311,6 +311,102 @@ class VideoBehaviorTests(unittest.TestCase):
         self.assertTrue(widget.controls_overlay.isVisible())
         widget.hide()
 
+    def test_video_preserves_native_aspect_ratio_across_resolutions(self):
+        widget = VideoWidget()
+        widget.video_surface.resize(1366, 600)
+        for video_size in (QSize(1920, 1080), QSize(2560, 1080), QSize(1440, 1080), QSize(1080, 1920)):
+            widget.video_size = video_size
+            widget._update_aspect_ratio_mode()
+            self.assertEqual(
+                widget.video_surface.aspectRatioMode(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+            )
+            rect = widget._video_content_rect()
+            expected_ratio = video_size.width() / video_size.height()
+            actual_ratio = rect.width() / max(1, rect.height())
+            self.assertLess(abs(actual_ratio - expected_ratio), 0.02)
+
+    def test_video_mode_hides_cover_art_and_audio_only_toolbar_buttons(self):
+        from unittest.mock import patch
+        from ui.main_window import MainWindow
+        from ui.playlist_panel import PlaylistPanel
+
+        with patch.object(PlaylistPanel, "start_library_scan"):
+            window = MainWindow()
+        try:
+            window._sync_media_mode_ui(True)
+            self.assertTrue(window.dashboard.cover_label.isHidden())
+            self.assertTrue(window.header.view_lyrics_btn.isHidden())
+            self.assertTrue(window.header.view_info_btn.isHidden())
+            self.assertTrue(window.header.equalizer_btn.isHidden())
+            self.assertTrue(window.header.record_btn.isHidden())
+            self.assertFalse(window.header.youtube_btn.isHidden())
+
+            window._sync_media_mode_ui(False)
+            self.assertFalse(window.dashboard.cover_label.isHidden())
+            self.assertFalse(window.header.view_lyrics_btn.isHidden())
+            self.assertFalse(window.header.view_info_btn.isHidden())
+            self.assertFalse(window.header.equalizer_btn.isHidden())
+            self.assertFalse(window.header.record_btn.isHidden())
+        finally:
+            window.close()
+
+    def test_video_overlays_hide_while_modal_dialog_is_open(self):
+        from unittest.mock import patch
+
+        widget = VideoWidget()
+        main_window = QMainWindow()
+        main_window.setCentralWidget(widget)
+        widget.resize(640, 360)
+        main_window.show()
+        self.app.processEvents()
+
+        widget.update_lyrics("Floating subtitle")
+        widget._sync_caption_overlay()
+        self.assertTrue(widget.lyrics_overlay.isVisible())
+
+        with patch.object(QApplication, "activeModalWidget", return_value=object()):
+            widget._sync_video_overlays()
+            self.assertFalse(widget.lyrics_overlay.isVisible())
+            self.assertFalse(widget.controls_overlay.isVisible())
+
+        widget._sync_caption_overlay()
+        self.assertTrue(widget.lyrics_overlay.isVisible())
+        main_window.close()
+
+    def test_video_control_overlay_buttons_emit_signals_and_have_solid_backdrop(self):
+        widget = VideoWidget()
+        events = []
+        widget.popout_requested.connect(lambda: events.append("popout"))
+        widget.captions_toggled.connect(lambda on: events.append(("captions", on)))
+        widget.edit_lyrics_requested.connect(lambda: events.append("edit"))
+        widget.fullscreen_requested.connect(lambda: events.append("fullscreen"))
+
+        widget.controls_overlay.show()
+        self.app.processEvents()
+        # Center of each button must have non-zero alpha so Windows layered
+        # windows do not pass clicks through to the video surface behind it.
+        grabbed = widget.controls_overlay.grab().toImage()
+        for btn in (
+            widget.controls_overlay.popout_button,
+            widget.controls_overlay.captions_button,
+            widget.controls_overlay.edit_lyrics_button,
+            widget.controls_overlay.fullscreen_button,
+        ):
+            center = btn.mapTo(widget.controls_overlay, btn.rect().center())
+            self.assertGreater(grabbed.pixelColor(center).alpha(), 100)
+
+        widget.controls_overlay.popout_button.click()
+        widget.controls_overlay.captions_button.click()
+        widget.controls_overlay.edit_lyrics_button.click()
+        widget.controls_overlay.fullscreen_button.click()
+        widget.controls_overlay.hide()
+
+        self.assertEqual(
+            events,
+            ["popout", ("captions", False), "edit", "fullscreen"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

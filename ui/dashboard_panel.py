@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
     QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider,
-    QToolButton, QComboBox, QDateEdit, QCheckBox
+    QToolButton, QComboBox, QDateEdit, QCheckBox, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QSize, QPointF, QDate
 from PyQt6.QtGui import (
@@ -16,6 +16,53 @@ from core.utils import app_logo_path, high_quality_cover_pixmap, resource_path
 from ui.lyric_animator import LyricAnimator
 from ui.video_widget import outlined_icon
 from core.video_templates import VideoTemplatesPage, TemplateStage
+
+
+class ElidedLabel(QLabel):
+    """QLabel that elides long text visually while keeping text() intact."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setSizePolicy(
+            self.sizePolicy().horizontalPolicy(),
+            self.sizePolicy().verticalPolicy(),
+        )
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def _update_tooltip(self):
+        text = self.text()
+        if text and self.fontMetrics().horizontalAdvance(text) > self.width():
+            self.setToolTip(text)
+        else:
+            self.setToolTip("")
+
+    def setText(self, text):
+        super().setText(text)
+        self._update_tooltip()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_tooltip()
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        elided = painter.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, self.width()
+        )
+        painter.drawText(
+            self.contentsRect(),
+            int(self.alignment() | Qt.AlignmentFlag.AlignVCenter),
+            elided,
+        )
 
 
 class ResponsiveLyricsPage(QWidget):
@@ -210,10 +257,12 @@ class DashboardPanel:
         self.parent = parent
         self.frame = QFrame()
         self.frame.setObjectName("rightPanel")
+        self.frame.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._manual_lyric_font_size = False
         self._last_word_display = None
         self.status_text = ""
         self._template_active = False
+        self._detached_to_player_bar = False
         
         self._setup()
         self.video_templates_page = VideoTemplatesPage(parent)
@@ -256,10 +305,12 @@ class DashboardPanel:
         song_details = QVBoxLayout()
         song_details.setSpacing(2)
         
-        self.title_label = QLabel("No track selected")
+        self.title_label = ElidedLabel("No track selected")
+        self.title_label.setObjectName("playerTitleLabel")
         self.title_label.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
         
-        self.artist_label = QLabel("")
+        self.artist_label = ElidedLabel("")
+        self.artist_label.setObjectName("playerArtistLabel")
         self.artist_label.setFont(QFont("Segoe UI", 10))
         
         song_details.addWidget(self.title_label)
@@ -286,7 +337,7 @@ class DashboardPanel:
         self._setup_metadata_page()
         self.stack.addWidget(self.metadata_page)
         
-        layout.addWidget(self.stack)
+        layout.addWidget(self.stack, 1)
         
         # Progress bar
         self.progress_frame = QFrame()
@@ -330,12 +381,24 @@ class DashboardPanel:
         
         content = QWidget()
         content.setObjectName("lyricsContent")
-        lc_layout = QVBoxLayout(content)
+        content_outer = QHBoxLayout(content)
+        content_outer.setContentsMargins(0, 0, 0, 0)
+        content_outer.setSpacing(0)
+
+        lyrics_column = QWidget(content)
+        lyrics_column.setMaximumWidth(960)
+        lyrics_column.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        content_outer.addWidget(lyrics_column)
+
+        lc_layout = QVBoxLayout(lyrics_column)
         lc_layout.setContentsMargins(40, 20, 40, 20)
         lc_layout.setSpacing(10)
         lc_layout.addStretch()
 
-        self.empty_state_widget = QWidget(content)
+        self.empty_state_widget = QWidget(lyrics_column)
         empty_layout = QVBoxLayout(self.empty_state_widget)
         empty_layout.setContentsMargins(0, 0, 0, 0)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -455,13 +518,27 @@ class DashboardPanel:
             self.song_info.hide()
             self.progress_frame.show()
         else:
-            if not self.parent._is_video_mode:
+            if not self.parent._is_video_mode and not self._detached_to_player_bar:
                 self.song_info.show()
             self.progress_frame.show()
 
     def set_song_info_visible(self, visible):
-        # The template already shows cover, title and artist.
-        self.song_info.setVisible(visible and not self._template_active)
+        # The template already shows cover, title and artist; when docked in the
+        # bottom player bar, the dashboard wrapper stays hidden.
+        self.song_info.setVisible(
+            visible and not self._template_active and not self._detached_to_player_bar
+        )
+
+    def mark_player_bar_attached(self):
+        self._detached_to_player_bar = True
+        self.song_info.hide()
+
+    def attach_player_bar(self, player_bar):
+        """Dock the bottom player bar inside the right dashboard panel so it
+        never extends under the left playlist sidebar."""
+        layout = self.frame.layout()
+        if layout is not None:
+            layout.addWidget(player_bar)
 
     def set_current_lyric(self, text: str, animate: bool = False):
         """
@@ -587,7 +664,7 @@ class DashboardPanel:
             or not hasattr(self, "_current_animator")
         ):
             return
-        width = self.lyrics_page.width() - 80
+        width = min(self.lyrics_page.width(), 960) - 80
         height = self.lyrics_page.height() - 80
         if width <= 0 or height <= 0:
             return
@@ -612,10 +689,28 @@ class DashboardPanel:
         
         content = QWidget()
         content.setObjectName("metaContent")
-        form = QGridLayout(content)
+        content_outer = QHBoxLayout(content)
+        content_outer.setContentsMargins(0, 0, 0, 0)
+        content_outer.setSpacing(0)
+
+        form_container = QWidget(content)
+        form_container.setMaximumWidth(860)
+        form_container.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        content_outer.addWidget(form_container)
+
+        form_wrapper = QVBoxLayout(form_container)
+        form_wrapper.setContentsMargins(0, 0, 0, 0)
+        form_wrapper.setSpacing(0)
+
+        form = QGridLayout()
         form.setSpacing(8)
         form.setContentsMargins(25, 15, 25, 15)
         form.setColumnStretch(1, 1)
+        form_wrapper.addLayout(form)
+        form_wrapper.addStretch()
         
         r = self._add_metadata_section_header(form, 0, "Track details")
         form.addWidget(QLabel("Title:"), r, 0)

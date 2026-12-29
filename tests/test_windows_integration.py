@@ -12,7 +12,17 @@ from PyQt6.QtWidgets import QApplication
 from core.windows_integration import (
     ALL_MEDIA_EXTENSIONS,
     AUDIO_PROG_ID,
+    THBN_CLICKED,
+    THUMB_BTN_NEXT,
+    THUMB_BTN_PLAY_PAUSE,
+    THUMB_BTN_PREV,
     VIDEO_PROG_ID,
+    WM_COMMAND,
+    WM_SETTINGCHANGE,
+    WindowsTaskbarToolbar,
+    _MSG,
+    _create_hicon_from_argb,
+    _render_thumb_icon_argb,
     refresh_window_taskbar_icon,
     register_windows_file_associations,
 )
@@ -216,6 +226,119 @@ class WindowsIntegrationTests(unittest.TestCase):
         finally:
             if os.path.exists(exe_path):
                 os.remove(exe_path)
+
+    def test_taskbar_toolbar_handles_prev_play_pause_and_next_commands(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows taskbar thumbnail toolbar test")
+
+        import ctypes
+
+        toolbar = WindowsTaskbarToolbar()
+        for btn_id, expected in (
+            (THUMB_BTN_PREV, "prev"),
+            (THUMB_BTN_PLAY_PAUSE, "play_pause"),
+            (THUMB_BTN_NEXT, "next"),
+        ):
+            msg = _MSG()
+            msg.message = WM_COMMAND
+            msg.wParam = (THBN_CLICKED << 16) | btn_id
+            self.assertEqual(
+                toolbar.handle_native_message(ctypes.addressof(msg)),
+                expected,
+            )
+
+        theme_msg = _MSG()
+        theme_msg.message = WM_SETTINGCHANGE
+        self.assertEqual(
+            toolbar.handle_native_message(ctypes.addressof(theme_msg)),
+            "theme_changed",
+        )
+
+        if toolbar._taskbar_created_msg:
+            created_msg = _MSG()
+            created_msg.message = toolbar._taskbar_created_msg
+            self.assertEqual(
+                toolbar.handle_native_message(ctypes.addressof(created_msg)),
+                "taskbar_created",
+            )
+
+    def test_taskbar_toolbar_renders_valid_hicons_and_updates_play_state(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows taskbar HICON test")
+
+        for light in (True, False):
+            for kind in ("prev", "play", "pause", "next"):
+                raw = _render_thumb_icon_argb(kind, light_taskbar=light, size=32)
+                self.assertEqual(len(raw), 32 * 32 * 4)
+                hicon = _create_hicon_from_argb(raw, size=32)
+                self.assertTrue(hicon)
+                import ctypes
+                ctypes.windll.user32.DestroyIcon(hicon)
+
+        toolbar = WindowsTaskbarToolbar()
+        calls = []
+
+        def fake_call(slot, buttons, count):
+            tips = [buttons[i].szTip for i in range(count)]
+            ids = [buttons[i].iId for i in range(count)]
+            calls.append((slot, ids, tips))
+            return True
+
+        with (
+            patch.object(toolbar, "_ensure_com", return_value=True),
+            patch.object(toolbar, "_call_thumb_method", side_effect=fake_call),
+        ):
+            try:
+                self.assertTrue(toolbar.attach(12345))
+                self.assertTrue(toolbar.set_playing(True))
+                self.assertTrue(toolbar.set_playing(False))
+            finally:
+                toolbar.cleanup()
+
+        self.assertEqual(
+            calls[0],
+            (15, [THUMB_BTN_PREV, THUMB_BTN_PLAY_PAUSE, THUMB_BTN_NEXT], ["Previous", "Play", "Next"]),
+        )
+        self.assertEqual(calls[1], (16, [THUMB_BTN_PLAY_PAUSE], ["Pause"]))
+        self.assertEqual(calls[2], (16, [THUMB_BTN_PLAY_PAUSE], ["Play"]))
+
+    def test_main_window_native_event_triggers_playback_controls(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows nativeEvent test")
+
+        import ctypes
+
+        with patch.object(PlaylistPanel, "start_library_scan"):
+            window = MainWindow()
+        try:
+            with (
+                patch.object(window, "prev_song") as prev_mock,
+                patch.object(window, "toggle_playback") as play_mock,
+                patch.object(window, "next_song") as next_mock,
+            ):
+                for btn_id in (THUMB_BTN_PREV, THUMB_BTN_PLAY_PAUSE, THUMB_BTN_NEXT):
+                    msg = _MSG()
+                    msg.message = WM_COMMAND
+                    msg.wParam = (THBN_CLICKED << 16) | btn_id
+                    handled, result = window.nativeEvent(
+                        b"windows_generic_MSG", ctypes.addressof(msg)
+                    )
+                    self.assertTrue(handled)
+                    self.assertEqual(result, 0)
+                unhandled_msg = _MSG()
+                unhandled_msg.message = 0x0000
+                handled, result = window.nativeEvent(
+                    b"windows_generic_MSG", ctypes.addressof(unhandled_msg)
+                )
+                self.assertFalse(handled)
+                self.assertIsInstance(result, int)
+                self.app.processEvents()
+
+            prev_mock.assert_called_once_with()
+            play_mock.assert_called_once_with()
+            next_mock.assert_called_once_with()
+        finally:
+            window.close()
 
 
 if __name__ == "__main__":

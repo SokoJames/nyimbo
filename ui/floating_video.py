@@ -1,5 +1,6 @@
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QApplication
 from PyQt6.QtCore import Qt, QPoint, QSize, pyqtSignal
+from PyQt6.QtGui import QColor, QPalette
 
 
 class FloatingVideoWindow(QDialog):
@@ -15,6 +16,12 @@ class FloatingVideoWindow(QDialog):
         self.video_widget = video_widget
         self.setWindowTitle("Nyimbo")
         self.setMinimumSize(120, 68)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("QDialog { background-color: #000000; border: none; }")
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
+        self.setPalette(palette)
+        self.setAutoFillBackground(True)
         self.return_to_main_after_fullscreen = False
         self._normal_position = None
         self._video_size = QSize(video_widget.video_size)

@@ -20,8 +20,10 @@ from core.media_library import (
     detect_disc_number_from_path,
     extract_and_cache_album_cover,
     group_media_records,
+    invalidate_album_cover_cache,
     read_media_record,
     scan_media_roots,
+    update_media_library_cache_entry,
 )
 
 
@@ -515,15 +517,38 @@ class PlaylistPanel:
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        search_wrap = QWidget()
+        search_wrap.setObjectName("playlistSearchWrap")
+        search_wrap_layout = QHBoxLayout(search_wrap)
+        search_wrap_layout.setContentsMargins(10, 10, 10, 4)
+        search_wrap_layout.setSpacing(0)
+
         self.search_input = QLineEdit()
         self.search_input.setObjectName("playlistSearch")
         self.search_input.setPlaceholderText("Search songs...")
         self.search_input.setClearButtonEnabled(True)
+        self.search_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.search_input.textChanged.connect(self._filter_lists)
-        layout.addWidget(self.search_input)
+        orig_search_key_press = self.search_input.keyPressEvent
+
+        def _search_key_press(event):
+            if event.key() == Qt.Key.Key_Escape:
+                self.search_input.clearFocus()
+                self.parent.setFocus()
+                event.accept()
+                return
+            orig_search_key_press(event)
+
+        self.search_input.keyPressEvent = _search_key_press
+        search_wrap_layout.addWidget(self.search_input)
+        layout.addWidget(search_wrap)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("playlistTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setExpanding(True)
+        self.tabs.tabBar().setUsesScrollButtons(False)
+        self.tabs.tabBar().setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.albums_page = QWidget()
         albums_layout = QVBoxLayout(self.albums_page)
@@ -920,6 +945,105 @@ class PlaylistPanel:
         self.parent.statusBar().showMessage(
             f"Library scan failed: {error}", 15000
         )
+
+    def refresh_item_metadata(self, file_path):
+        """Re-read a track's tags from disk and refresh its sidebar entry & cover."""
+        if not file_path or not os.path.isfile(file_path):
+            return
+        abs_path = os.path.abspath(file_path)
+        norm_key = self._normalized_media_path(abs_path)
+        record = update_media_library_cache_entry(abs_path)
+        if record is None:
+            record = read_media_record(abs_path)
+
+        # Clear delegate pixmap caches so updated/removed album art repaints immediately
+        for widget in (self.list_widget, self.pinned_header):
+            delegate = widget.itemDelegate()
+            if hasattr(delegate, "cover_cache"):
+                delegate.cover_cache.clear()
+        self._cover_requested_ids.clear()
+
+        # Remove existing single or album track entry (invalidating old album cover cache)
+        was_known = norm_key in self._known_media_paths
+        for row in range(self.singles_list.count()):
+            item = self.singles_list.item(row)
+            if item and self._normalized_media_path(item.data(self.PATH_ROLE) or "") == norm_key:
+                self._remove_single(item)
+                was_known = True
+                break
+
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            if item is None:
+                continue
+            item_type = item.data(self.TYPE_ROLE)
+            if item_type == "album":
+                album = item.data(self.ALBUM_ROLE)
+                if not album:
+                    continue
+                matching_song = next(
+                    (
+                        sp for sp in album.get("songs", [])
+                        if self._normalized_media_path(sp) == norm_key
+                    ),
+                    None,
+                )
+                if matching_song is None:
+                    continue
+                was_known = True
+                old_key = album.get("group_key")
+                old_album_key = (
+                    f"{old_key[0]}|{old_key[1]}"
+                    if isinstance(old_key, tuple) and len(old_key) == 2
+                    else ""
+                )
+                invalidate_album_cover_cache(album.get("songs", []), album_key=old_album_key)
+                if album.get("expanded"):
+                    self._collapse_album(item)
+                album["songs"] = [
+                    sp for sp in album.get("songs", [])
+                    if self._normalized_media_path(sp) != norm_key
+                ]
+                album["cover"] = None
+                self._forget_session_path(matching_song)
+                if matching_song in self._play_order:
+                    self._play_order.remove(matching_song)
+                self._play_order_paths.discard(norm_key)
+                self._known_media_paths.discard(norm_key)
+                self._media_records.pop(norm_key, None)
+                if not album["songs"]:
+                    self._album_items.pop(old_key, None)
+                    self.list_widget.takeItem(row)
+                else:
+                    album["count"] = len(album["songs"])
+                    item.setData(self.ALBUM_ROLE, album)
+                    self._request_album_cover(album)
+                break
+
+        # Invalidate cover cache for the track's new album group too
+        new_album_name = (record.get("album") or "").strip()
+        if new_album_name:
+            new_artist = (record.get("album_artist") or record.get("artist") or "").strip()
+            new_group_key = (new_artist.casefold(), new_album_name.casefold())
+            new_album_key = f"{new_group_key[0]}|{new_group_key[1]}"
+            invalidate_album_cover_cache([abs_path], album_key=new_album_key)
+            existing_target = self._album_items.get(new_group_key)
+            if existing_target is not None:
+                target_album = existing_target.data(self.ALBUM_ROLE)
+                if target_album:
+                    target_album["cover"] = None
+                    existing_target.setData(self.ALBUM_ROLE, target_album)
+
+        if was_known or self._playing_path == abs_path:
+            self.add_library_records(
+                [record],
+                session_paths=[abs_path],
+                select_tab=False,
+                load_covers=True,
+                create_video_thumbnails=False,
+            )
+            if self._playing_path and self._normalized_media_path(self._playing_path) == norm_key:
+                self.set_playing_path(abs_path)
 
     def add_item(self, file_path, select_tab=True):
         """Add a media file, grouping tagged songs into their album."""

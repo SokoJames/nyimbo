@@ -257,13 +257,18 @@ class VideoRecorder:
         self._frames_written = 0
 
     def write_frame(self, current_lyric: str = "", prev_lyric: str = "",
-                    next_lyric: str = "", position_seconds: float = None):
+                    next_lyric: str = "", position_seconds: float = None,
+                    spectrum=None, beat_level: float = 0.0):
         """Queue playback state for rendering away from the UI thread."""
         if not self.is_recording or self.writer is None:
             return
+        spec_tuple = (
+            tuple(float(v) for v in spectrum) if spectrum is not None else None
+        )
         self._frame_queue.put_nowait((
             current_lyric, prev_lyric, next_lyric, position_seconds,
             self.title, self.artist, self.cover_data, self.template_id,
+            spec_tuple, float(beat_level),
         ))
 
     def _frame_writer_loop(self):
@@ -302,12 +307,15 @@ class VideoRecorder:
             self._write_frame_at_state(state)
 
     def _write_frame_at_state(self, state):
-        current, previous, following, _, title, artist, cover, template = state
+        current, previous, following, _, title, artist, cover, template = state[:8]
+        spectrum = state[8] if len(state) > 8 else None
+        beat_level = state[9] if len(state) > 9 else 0.0
         self.writer.write(render_frame(
             template, title=title, artist=artist, current=current,
             previous=previous, following=following, cover_data=cover,
             width=self.width, height=self.height,
             position_seconds=self._frames_written / self.fps,
+            spectrum=spectrum, beat_level=beat_level,
         ))
         self._frames_written += 1
 

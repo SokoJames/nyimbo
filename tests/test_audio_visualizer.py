@@ -31,6 +31,24 @@ class AudioVisualizerTests(unittest.TestCase):
         self.assertEqual(beat_level, 0)
         self.assertEqual(envelope, 0)
 
+    def test_low_frequency_bands_have_no_empty_sub_bin_gaps(self):
+        sample_rate = 48000
+        times = np.arange(1024, dtype=np.float32) / sample_rate
+        signal = (
+            0.5 * np.sin(2 * np.pi * 65 * times)
+            + 0.4 * np.sin(2 * np.pi * 120 * times)
+            + 0.3 * np.sin(2 * np.pi * 240 * times)
+        )
+
+        levels, beat_level, _ = analyze_audio_chunk(
+            np.column_stack((signal, signal)),
+            sample_rate,
+        )
+
+        self.assertEqual(len(levels), SPECTRUM_BAR_COUNT)
+        self.assertTrue(np.all(levels[:12] > 0.05))
+        self.assertGreater(beat_level, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

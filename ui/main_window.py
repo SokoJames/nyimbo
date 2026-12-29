@@ -2,21 +2,25 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import sys
 import tempfile
+import time
 from PyQt6.QtWidgets import (
     QMainWindow, QDialog, QWidget, QVBoxLayout, QSplitter,
     QFileDialog, QMenuBar, QMenu, QStatusBar,
     QMessageBox, QProgressDialog
 )
 from PyQt6.QtCore import (
-    Qt, QDate, QObject, QRunnable, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSignal, pyqtSlot,
+    Qt, QDate, QObject, QPoint, QRunnable, QTimer, QSettings, QThreadPool, QStandardPaths, QUrl, pyqtSignal, pyqtSlot,
 )
 from PyQt6.QtGui import QAction, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
 
+import miniaudio
+from mutagen import File as MutagenFile
 from mutagen.mp3 import MP3
 from mutagen.id3 import (
-    ID3, TIT2, TPE1, TALB, TDRC, TCON, TRCK, COMM, APIC, TXXX,
+    ID3, TIT2, TPE1, TPE2, TALB, TDRC, TCON, TRCK, COMM, APIC, TXXX,
 )
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
@@ -37,7 +41,10 @@ from core.updater import (
     select_release_asset,
 )
 from core.utils import build_app_icon, get_app_version, high_quality_cover_pixmap, resource_path
-from core.windows_integration import refresh_window_taskbar_icon
+from core.windows_integration import (
+    WindowsTaskbarToolbar,
+    refresh_window_taskbar_icon,
+)
 from config.themes import get_theme
 from config.youtube import (
     YOUTUBE_OAUTH_CLIENT_JSON_PATH,
@@ -127,6 +134,7 @@ class MainWindow(QMainWindow):
         self._audio_load_generation = 0
         self._audio_load_workers = {}
         self._taskbar_icon_refreshed = False
+        self._taskbar_toolbar = WindowsTaskbarToolbar()
         self._last_total_time_text = "00:00"
         self._last_current_time_text = "00:00"
         self._last_slider_value = 0
@@ -255,15 +263,15 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(0)
         main_layout.setContentsMargins(0, 0, 0, 0)
         
-        self.addToolBar(self.header.get_toolbar())
-        
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(1)
         splitter.addWidget(self.playlist_panel.get_frame())
         splitter.addWidget(self.dashboard.get_frame())
         splitter.setSizes([250, 750])
-        
-        main_layout.addWidget(splitter)
+
+        main_layout.addWidget(splitter, 1)
+        self.header.attach_dashboard_widgets(self.dashboard)
+        self.dashboard.attach_player_bar(self.header.get_toolbar())
         
         self.content_stack = self.dashboard.get_stack()
         self.content_stack.insertWidget(1, self.video_widget)
@@ -273,6 +281,8 @@ class MainWindow(QMainWindow):
             self.dashboard.get_video_templates_page()
         )
         self._wire_equalizer()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocus()
     
     def setup_menubar(self):
         menubar = self.menuBar()
@@ -626,6 +636,54 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
             refresh_window_taskbar_icon(int(self.winId()))
 
+    def _attach_windows_taskbar_toolbar(self, force_readd=False):
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+            self._taskbar_toolbar.attach(int(self.winId()), force_readd=force_readd)
+            self._sync_taskbar_playback_state()
+
+    def _refresh_windows_taskbar_toolbar_theme(self):
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+            self._taskbar_toolbar.refresh_theme()
+
+    def _sync_taskbar_playback_state(self, is_playing=None):
+        if not hasattr(self, "_taskbar_toolbar"):
+            return
+        if is_playing is None:
+            if self._is_video_mode:
+                is_playing = bool(self.video_engine.is_playing)
+            elif self._audio_loading:
+                is_playing = bool(self._pending_audio_autoplay)
+            else:
+                is_playing = bool(self._audio_loaded and self.audio.is_playing)
+        self._taskbar_toolbar.set_playing(bool(is_playing))
+
+    def nativeEvent(self, eventType, message):
+        if (
+            sys.platform == "win32"
+            and hasattr(self, "_taskbar_toolbar")
+            and bytes(eventType) in (b"windows_generic_MSG", b"windows_dispatcher_MSG")
+        ):
+            action = self._taskbar_toolbar.handle_native_message(int(message))
+            if action == "taskbar_created":
+                QTimer.singleShot(
+                    0, lambda: self._attach_windows_taskbar_toolbar(force_readd=True)
+                )
+            elif action == "theme_changed":
+                QTimer.singleShot(0, self._refresh_windows_taskbar_toolbar_theme)
+            elif action == "prev":
+                QTimer.singleShot(0, self.prev_song)
+                return True, 0
+            elif action == "play_pause":
+                QTimer.singleShot(0, self.toggle_playback)
+                return True, 0
+            elif action == "next":
+                QTimer.singleShot(0, self.next_song)
+                return True, 0
+        # Return (False, 0) instead of super().nativeEvent(...) because PyQt6's
+        # default QWidget.nativeEvent returns (False, None), which causes a SIP
+        # access violation on 64-bit Windows when converting None to qintptr*.
+        return False, 0
+
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_floating_lyrics_visibility)
@@ -636,7 +694,9 @@ class MainWindow(QMainWindow):
         ):
             self._taskbar_icon_refreshed = True
             QTimer.singleShot(0, self._refresh_windows_taskbar_icon)
+            QTimer.singleShot(0, self._attach_windows_taskbar_toolbar)
             QTimer.singleShot(500, self._refresh_windows_taskbar_icon)
+            QTimer.singleShot(500, self._attach_windows_taskbar_toolbar)
 
     def toggle_video_popout(self, fullscreen=False, position=None):
         if not self._is_video_mode:
@@ -790,6 +850,11 @@ class MainWindow(QMainWindow):
         accent_text = "#222222" if self.dark_mode else "#ffffff"
         selected_item_text = "#ffffff" if self.dark_mode else "#000000"
         border = t["border"]
+        subtle_border = "rgba(255, 255, 255, 0.06)" if self.dark_mode else "rgba(0, 0, 0, 0.08)"
+        splitter_hover = "rgba(255, 255, 255, 0.18)" if self.dark_mode else "rgba(0, 0, 0, 0.22)"
+        focus_border = "rgba(255, 255, 255, 0.22)" if self.dark_mode else "rgba(0, 0, 0, 0.25)"
+        scroll_handle = "rgba(255, 255, 255, 0.16)" if self.dark_mode else "rgba(0, 0, 0, 0.18)"
+        scroll_handle_hover = "rgba(255, 255, 255, 0.34)" if self.dark_mode else "rgba(0, 0, 0, 0.36)"
         hover = t["hover"]
         header_bg = t["header_bg"]
         sidebar_bg = t["sidebar_bg"]
@@ -801,29 +866,47 @@ class MainWindow(QMainWindow):
             QDialog, QMessageBox {{ background-color: {bg}; color: {text}; }}
             QMessageBox QLabel {{ color: {text}; background: transparent; }}
             #centralWidget {{ background-color: {bg}; }}
-            #headerToolbar {{ background-color: {header_bg}; border-bottom: 1px solid {border}; padding: 3px 8px; spacing: 6px; }}
+            #headerToolbar {{ background-color: {header_bg}; border-bottom: 1px solid {subtle_border}; padding: 3px 8px; spacing: 6px; }}
+            #playerBar {{ background-color: {header_bg}; border-top: 1px solid {subtle_border}; }}
+            #playerProgressSlot, #playerCenterColumn, #playerControlsRow, #playerTrackInfo, #playerTransport, #playerRightControls {{ background: transparent; border: none; }}
+            #playerTitleLabel {{ color: {text}; background: transparent; }}
+            #playerArtistLabel {{ color: {text_secondary}; background: transparent; }}
+            #playerDivider {{ background-color: {subtle_border}; border: none; }}
             QToolButton {{ color: {text_secondary}; padding: 4px 10px; border-radius: 4px; font-size: 11px; border: none; }}
             QToolButton:hover {{ background-color: {hover}; color: {text}; }}
+            QToolButton#playerIconBtn {{ color: {text_secondary}; background: transparent; border: none; border-radius: 4px; padding: 0px; outline: none; }}
+            QToolButton#playerIconBtn:hover {{ background-color: {hover}; color: {text}; }}
+            QToolButton#playerIconBtn:pressed {{ background-color: {hover}; color: {text}; }}
+            QToolButton#playerPlayBtn {{ color: {text}; background: transparent; border: none; border-radius: 4px; padding: 0px; outline: none; }}
+            QToolButton#playerPlayBtn:hover {{ background-color: {hover}; color: {text}; }}
+            QToolButton#playerPlayBtn:pressed {{ background-color: {hover}; color: {text}; }}
+            QSlider#playerVolumeSlider::groove:horizontal {{ height: 3px; background: {border}; border-radius: 1px; }}
+            QSlider#playerVolumeSlider::handle:horizontal {{ background: {accent}; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }}
+            QSlider#playerVolumeSlider::sub-page:horizontal {{ background: {accent}; border-radius: 1px; }}
             QToolButton#lyricsResyncButton {{ color: {text_secondary}; background: transparent; padding: 0px; font-size: 18px; }}
             QToolButton#lyricsResyncButton:hover {{ background-color: transparent; color: {text}; }}
             QToolButton::menu-indicator {{ image: none; }}
             QProgressDialog {{ background-color: {bg}; color: {text}; }}
             QProgressBar {{ background-color: {input_bg}; color: {text_secondary}; border: 1px solid {border}; border-radius: 4px; text-align: center; }}
             QProgressBar::chunk {{ background-color: {accent}; border-radius: 3px; }}
-            #leftPanel {{ background-color: {sidebar_bg}; border-right: 1px solid {border}; }}
-            #playlistHeader {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
+            #leftPanel {{ background-color: {sidebar_bg}; border: none; }}
+            #playlistSearchWrap {{ background-color: {sidebar_bg}; border: none; }}
+            QLineEdit#playlistSearch {{ background-color: {surface}; color: {text}; border: 1px solid {subtle_border}; border-radius: 8px; padding: 6px 12px; font-size: 12px; }}
+            QLineEdit#playlistSearch:focus {{ background-color: {input_bg}; border: 1px solid {focus_border}; }}
+            #playlistHeader {{ background-color: {surface}; border-bottom: 1px solid {subtle_border}; }}
             #playlistWidget, #playlistVideos, #playlistSingles {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; font-size: 12px; padding: 6px; }}
             #playlistWidget::item, #playlistVideos::item, #playlistSingles::item {{ padding: 0px; border: none; border-radius: 8px; }}
             #playlistWidget::item:hover, #playlistVideos::item:hover, #playlistSingles::item:hover {{ background-color: {hover}; }}
             #playlistWidget::item:selected, #playlistVideos::item:selected, #playlistSingles::item:selected {{ background-color: {hover}; color: {selected_item_text}; border-left: 3px solid {accent}; }}
             #playlistWidget::item:selected:hover, #playlistVideos::item:selected:hover, #playlistSingles::item:selected:hover {{ background-color: {hover}; }}
             #playlistTabs::pane {{ border: none; }}
-            #playlistTabs QTabBar::tab {{ color: {text_secondary}; background-color: {sidebar_bg}; border: none; padding: 8px 10px; }}
+            #playlistTabs QTabBar::tab {{ color: {text_secondary}; background-color: {sidebar_bg}; border: none; border-bottom: 1px solid {subtle_border}; padding: 8px 6px; }}
+            #playlistTabs QTabBar::tab:hover {{ color: {text}; }}
             #playlistTabs QTabBar::tab:selected {{ color: {accent}; border-bottom: 2px solid {accent}; }}
             #pinnedAlbumHeader {{ background-color: {sidebar_bg}; color: {text}; border: none; outline: none; }}
             #pinnedAlbumHeader::item {{ padding: 0px; border: none; border-radius: 8px; }}
             #rightPanel {{ background-color: {bg}; }}
-            #songInfo {{ background-color: {surface}; border-bottom: 1px solid {border}; }}
+            #songInfo {{ background-color: {surface}; border-bottom: 1px solid {subtle_border}; }}
             #lyricsScroll {{ background-color: {scroll_bg}; border: none; }}
             #lyricsContent {{ background-color: {scroll_bg}; }}
             #lyricsPage {{ background-color: {scroll_bg}; }}
@@ -847,7 +930,7 @@ class MainWindow(QMainWindow):
             QCalendarWidget#metaYearCalendar QAbstractItemView {{ color: {text}; background-color: {surface}; selection-background-color: {accent}; selection-color: {accent_text}; alternate-background-color: {surface2}; outline: 0; }}
             QCalendarWidget#metaYearCalendar QAbstractItemView::item:hover {{ background-color: {hover}; }}
             QCalendarWidget#metaYearCalendar QAbstractItemView::item:selected {{ color: {accent_text}; background-color: {accent}; }}
-            #progressFrame {{ background-color: {surface}; border-top: 1px solid {border}; }}
+            #progressFrame {{ background-color: transparent; border: none; }}
             QLabel {{ color: {text}; background: transparent; }}
             QLineEdit, QTextEdit, QPlainTextEdit, #metaComment {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; font-size: 12px; }}
             QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {accent}; }}
@@ -871,23 +954,25 @@ class MainWindow(QMainWindow):
             QComboBox {{ background-color: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 4px 8px; }}
             QComboBox QAbstractItemView {{ background-color: {surface}; color: {text}; selection-background-color: {hover}; }}
             QCheckBox {{ color: {text}; }}
-            QStatusBar {{ background-color: {header_bg}; color: {text_secondary}; border-top: 1px solid {border}; font-size: 11px; }}
-            QMenuBar {{ background-color: {header_bg}; color: {text}; border-bottom: 1px solid {border}; padding: 2px; }}
-            QMenuBar::item:selected {{ background-color: {hover}; border-radius: 3px; }}
-            QMenu {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 6px; padding: 4px; }}
-            QMenu::item {{ padding: 6px 30px 6px 12px; border-radius: 3px; }}
+            QStatusBar {{ background-color: {header_bg}; color: {text_secondary}; border-top: 1px solid {subtle_border}; font-size: 11px; }}
+            QMenuBar {{ background-color: {header_bg}; color: {text}; border-bottom: 1px solid {subtle_border}; padding: 2px 4px; }}
+            QMenuBar::item {{ padding: 4px 10px; border-radius: 4px; }}
+            QMenuBar::item:selected {{ background-color: {hover}; border-radius: 4px; }}
+            QMenu {{ background-color: {surface}; color: {text}; border: 1px solid {subtle_border}; border-radius: 8px; padding: 4px; }}
+            QMenu::item {{ padding: 6px 30px 6px 12px; border-radius: 4px; }}
             QMenu::item:selected {{ background-color: {hover}; color: {text}; }}
-            QMenu::separator {{ height: 1px; background: {border}; margin: 3px 8px; }}
-            QScrollBar:vertical {{ background: {surface}; width: 10px; margin: 0; border-radius: 5px; }}
-            QScrollBar::horizontal {{ background: {surface}; height: 10px; margin: 0; border-radius: 5px; }}
-            QScrollBar::handle:vertical {{ background: {text_secondary}; border-radius: 4px; min-height: 30px; margin: 1px; }}
-            QScrollBar::handle:horizontal {{ background: {text_secondary}; border-radius: 4px; min-width: 30px; margin: 1px; }}
-            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {accent}; }}
+            QMenu::separator {{ height: 1px; background: {subtle_border}; margin: 4px 8px; }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 4px 1px; border: none; }}
+            QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 1px 4px; border: none; }}
+            QScrollBar::handle:vertical {{ background: {scroll_handle}; border-radius: 3px; min-height: 32px; margin: 0 1px; }}
+            QScrollBar::handle:horizontal {{ background: {scroll_handle}; border-radius: 3px; min-width: 32px; margin: 1px 0; }}
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {scroll_handle_hover}; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; border: none; }}
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
-            QSplitter::handle {{ background-color: {border}; }}
+            QSplitter::handle {{ background-color: {subtle_border}; }}
+            QSplitter::handle:hover {{ background-color: {splitter_hover}; }}
             QScrollArea {{ border: none; background: transparent; }}
             QLabel#aboutLogo {{ }}
             QLabel#aboutName {{ color: {text}; }}
@@ -922,7 +1007,7 @@ class MainWindow(QMainWindow):
         
         self.playlist_panel.apply_theme(t)
         self.dashboard.apply_theme(t)
-        self.dashboard.cover_label.setStyleSheet(f"background-color: {surface2}; border-radius: 4px; color: {text_secondary}; font-size: 11px;")
+        self.dashboard.cover_label.setStyleSheet(f"background-color: {surface2}; border-radius: 6px; color: {text_secondary}; font-size: 11px;")
         
         if hasattr(self, 'theme_action'):
             self.theme_action.setText("Switch to Light Mode" if self.dark_mode else "Switch to Dark Mode")
@@ -938,14 +1023,18 @@ class MainWindow(QMainWindow):
     def _update_repeat_style(self):
         t = get_theme("Dark" if self.dark_mode else "Light")
         if self.repeat_mode > 0:
-            self.header.repeat_btn.setStyleSheet(f"QToolButton {{ color: {t['accent']}; background-color: {t['hover']}; border-radius: 4px; padding: 4px 10px; }}")
+            self.header.repeat_btn.setStyleSheet(
+                f"QToolButton {{ color: {t['accent']}; background-color: {t['hover']}; border: none; border-radius: 4px; padding: 0px; }}"
+            )
         else:
             self.header.repeat_btn.setStyleSheet("")
     
     def _update_shuffle_style(self):
         t = get_theme("Dark" if self.dark_mode else "Light")
         if self.shuffle_mode:
-            self.header.shuffle_btn.setStyleSheet(f"QToolButton {{ color: {t['accent']}; background-color: {t['hover']}; border-radius: 4px; padding: 4px 10px; }}")
+            self.header.shuffle_btn.setStyleSheet(
+                f"QToolButton {{ color: {t['accent']}; background-color: {t['hover']}; border: none; border-radius: 4px; padding: 0px; }}"
+            )
         else:
             self.header.shuffle_btn.setStyleSheet("")
     
@@ -1025,8 +1114,9 @@ class MainWindow(QMainWindow):
         disconnect_action.triggered.connect(self.disconnect_youtube_account)
         menu.exec(
             self.header.youtube_btn.mapToGlobal(
-                self.header.youtube_btn.rect().bottomLeft()
+                self.header.youtube_btn.rect().topLeft()
             )
+            - QPoint(0, menu.sizeHint().height())
         )
 
     def _resolve_youtube_auth(self):
@@ -1272,6 +1362,8 @@ class MainWindow(QMainWindow):
         self.audio.play()
         self.timer.start()
         self.header.set_play_icon(self.header.icon("pause.png"))
+        if hasattr(self, "_sync_taskbar_playback_state"):
+            self._sync_taskbar_playback_state(True)
 
         if self.video_recorder.start_recording():
             self.video_recorder.write_frame(
@@ -1691,163 +1783,315 @@ class MainWindow(QMainWindow):
             )
         )
     
-    def save_metadata(self):
-        file_path = self._current_media_path
-        if self._is_video_mode or not file_path:
-            QMessageBox.warning(self, "Warning", "Load an audio file before saving metadata.")
-            return
+    @staticmethod
+    def _parse_track_numbers(raw_track: str):
+        match = re.match(r"^\s*(\d+)(?:\s*/\s*(\d+))?", str(raw_track or ""))
+        if not match:
+            return None
+        track_num = int(match.group(1))
+        total_num = int(match.group(2)) if match.group(2) else 0
+        return track_num, total_num
+
+    @staticmethod
+    def _verify_audio_file_integrity(file_path: str, ext: str):
+        """Verify that a written audio file still has valid container & audio stream."""
+        if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
+            raise IOError("Written audio file is empty.")
+        parsed = MutagenFile(file_path)
+        if parsed is None or parsed.info is None:
+            raise IOError("Written audio file could not be parsed by mutagen.")
+        if getattr(parsed.info, "length", 0) <= 0:
+            raise IOError("Written audio file has zero duration.")
+        if ext in {".mp3", ".wav", ".flac", ".ogg"}:
+            info = miniaudio.get_file_info(file_path)
+            if not info or int(info.sample_rate or 0) <= 0 or int(info.num_frames or 0) <= 0:
+                raise IOError("Written audio stream failed decoder verification.")
+        elif ext == ".m4a":
+            mp4 = MP4(file_path)
+            if not mp4.info or getattr(mp4.info, "sample_rate", 0) <= 0:
+                raise IOError("Written M4A stream failed verification.")
+
+    def _write_metadata_atomically(
+        self,
+        file_path: str,
+        *,
+        title: str,
+        artist: str,
+        album: str,
+        year: str,
+        genre: str,
+        track: str,
+        comment: str,
+        secondary_artists,
+        featured_artists,
+        producers,
+        cover,
+    ):
+        """Safely write metadata to a temporary copy, verify audio integrity,
+        then atomically replace file_path so the song can never be corrupted."""
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext not in {".mp3", ".wav", ".flac", ".ogg", ".m4a"}:
+            raise ValueError(
+                f"Metadata editing is not supported for {ext or 'this file type'}."
+            )
+
+        directory = os.path.dirname(os.path.abspath(file_path)) or "."
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".nyimbo_meta_",
+            suffix=ext,
+            dir=directory,
+        )
+        os.close(fd)
         try:
-            ext = os.path.splitext(file_path)[1].lower()
-            d = self.dashboard
-            secondary_artists = d.get_metadata_artists("secondary")
-            featured_artists = d.get_metadata_artists("featured")
-            producers = d.get_metadata_credits("producer")
-            year = self._metadata_year_value()
-            genre = d.meta_genre.currentText().strip()
-            if ext in {'.mp3', '.wav'}:
-                audio = MP3(file_path, ID3=ID3) if ext == '.mp3' else WAVE(file_path)
-                if not audio.tags:
-                    if ext == '.mp3':
-                        audio.tags = ID3()
-                    else:
-                        audio.add_tags()
+            shutil.copy2(file_path, temp_path)
+
+            if ext in {".mp3", ".wav"}:
+                audio = MP3(temp_path, ID3=ID3) if ext == ".mp3" else WAVE(temp_path)
+                if audio.tags is None:
+                    audio.add_tags()
                 tags = audio.tags
+                old_primary, _ = self._id3_primary_and_secondary_artists(tags)
+                old_album_artist = str(tags.get("TPE2", "")).strip()
+
                 for tag_name, frame_type, value in (
-                    ('TIT2', TIT2, d.meta_title.text()),
-                    ('TPE1', TPE1, d.meta_artist.text()),
-                    ('TALB', TALB, d.meta_album.text()),
-                    ('TDRC', TDRC, year),
-                    ('TCON', TCON, genre),
-                    ('TRCK', TRCK, d.meta_track.text()),
+                    ("TIT2", TIT2, title),
+                    ("TPE1", TPE1, artist),
+                    ("TALB", TALB, album),
+                    ("TDRC", TDRC, year),
+                    ("TCON", TCON, genre),
+                    ("TRCK", TRCK, track),
                 ):
                     tags.delall(tag_name)
                     if value.strip():
                         tags.add(frame_type(encoding=3, text=value.strip()))
+
+                if artist.strip() and (
+                    not old_album_artist
+                    or old_album_artist.casefold() == old_primary.casefold()
+                ):
+                    tags.delall("TPE2")
+                    tags.add(TPE2(encoding=3, text=artist.strip()))
+
                 self._replace_id3_artist_credits(
                     tags, secondary_artists, featured_artists, producers
                 )
-                tags.delall('COMM')
-                comment = d.meta_comment.toPlainText().strip()
-                if comment:
-                    tags.add(COMM(encoding=3, lang='eng', desc='', text=comment))
-                cover = self.new_cover_data if self.new_cover_data else self.original_cover
-                tags.delall('APIC')
+                tags.delall("COMM")
+                if comment.strip():
+                    tags.add(COMM(encoding=3, lang="eng", desc="", text=comment.strip()))
+                tags.delall("APIC")
                 if cover:
-                    tags.add(APIC(
-                        encoding=3,
-                        mime=self._cover_mime_type(cover),
-                        type=3,
-                        desc='Cover',
-                        data=cover,
-                    ))
-                audio.save()
-            elif ext == '.flac':
-                audio = FLAC(file_path)
+                    tags.add(
+                        APIC(
+                            encoding=3,
+                            mime=self._cover_mime_type(cover),
+                            type=3,
+                            desc="Cover",
+                            data=bytes(cover),
+                        )
+                    )
+                audio.save(v2_version=3)
+            elif ext == ".flac":
+                audio = FLAC(temp_path)
+                old_primary, _ = self._vorbis_primary_and_secondary_artists(audio)
+                old_album_artist = (audio.get("albumartist", [""])[0] or "").strip()
                 for key, value in (
-                    ('title', d.meta_title.text()),
-                    ('artist', d.meta_artist.text()),
-                    ('album', d.meta_album.text()),
-                    ('date', year),
-                    ('genre', genre),
-                    ('tracknumber', d.meta_track.text()),
-                    ('comment', d.meta_comment.toPlainText()),
+                    ("title", title),
+                    ("artist", artist),
+                    ("album", album),
+                    ("date", year),
+                    ("genre", genre),
+                    ("tracknumber", track),
+                    ("comment", comment),
                 ):
                     if value.strip():
                         audio[key] = value.strip()
                     else:
                         audio.pop(key, None)
+                if artist.strip() and (
+                    not old_album_artist
+                    or old_album_artist.casefold() == old_primary.casefold()
+                ):
+                    audio["albumartist"] = artist.strip()
                 self._replace_vorbis_artist_credits(
                     audio, secondary_artists, featured_artists, producers
                 )
-                cover = self.new_cover_data if self.new_cover_data else self.original_cover
                 audio.clear_pictures()
                 if cover:
                     pic = Picture()
                     pic.type = 3
                     pic.mime = self._cover_mime_type(cover)
-                    pic.data = cover
+                    pic.data = bytes(cover)
                     audio.add_picture(pic)
                 audio.save()
-            elif ext == '.ogg':
-                audio = OggVorbis(file_path)
+            elif ext == ".ogg":
+                audio = OggVorbis(temp_path)
+                old_primary, _ = self._vorbis_primary_and_secondary_artists(audio)
+                old_album_artist = (audio.get("albumartist", [""])[0] or "").strip()
                 for key, value in (
-                    ('title', d.meta_title.text()),
-                    ('artist', d.meta_artist.text()),
-                    ('album', d.meta_album.text()),
-                    ('date', year),
-                    ('genre', genre),
-                    ('tracknumber', d.meta_track.text()),
-                    ('comment', d.meta_comment.toPlainText()),
+                    ("title", title),
+                    ("artist", artist),
+                    ("album", album),
+                    ("date", year),
+                    ("genre", genre),
+                    ("tracknumber", track),
+                    ("comment", comment),
                 ):
                     if value.strip():
                         audio[key] = value.strip()
                     else:
                         audio.pop(key, None)
+                if artist.strip() and (
+                    not old_album_artist
+                    or old_album_artist.casefold() == old_primary.casefold()
+                ):
+                    audio["albumartist"] = artist.strip()
                 self._replace_vorbis_artist_credits(
                     audio, secondary_artists, featured_artists, producers
                 )
-                cover = self.new_cover_data if self.new_cover_data else self.original_cover
                 if cover:
                     picture = Picture()
                     picture.type = 3
                     picture.mime = self._cover_mime_type(cover)
-                    picture.data = cover
+                    picture.data = bytes(cover)
                     audio["metadata_block_picture"] = [
                         base64.b64encode(picture.write()).decode("ascii")
                     ]
                 else:
                     audio.pop("metadata_block_picture", None)
                 audio.save()
-            elif ext == '.m4a':
-                audio = MP4(file_path)
-                if not audio.tags:
-                    from mutagen.mp4 import MP4Tags
-                    audio.tags = MP4Tags()
+            elif ext == ".m4a":
+                audio = MP4(temp_path)
+                if audio.tags is None:
+                    audio.add_tags()
+                old_primary, _ = self._mp4_primary_and_secondary_artists(audio.tags)
+                old_album_artist = (audio.tags.get("aART", [""])[0] or "").strip()
                 for key, value in (
-                    ('\xa9nam', d.meta_title.text()),
-                    ('\xa9ART', d.meta_artist.text()),
-                    ('\xa9alb', d.meta_album.text()),
-                    ('\xa9day', year),
-                    ('\xa9gen', genre),
-                    ('\xa9cmt', d.meta_comment.toPlainText()),
+                    ("\xa9nam", title),
+                    ("\xa9ART", artist),
+                    ("\xa9alb", album),
+                    ("\xa9day", year),
+                    ("\xa9gen", genre),
+                    ("\xa9cmt", comment),
                 ):
                     if value.strip():
                         audio.tags[key] = [value.strip()]
                     else:
                         audio.tags.pop(key, None)
+                if artist.strip() and (
+                    not old_album_artist
+                    or old_album_artist.casefold() == old_primary.casefold()
+                ):
+                    audio.tags["aART"] = [artist.strip()]
                 self._replace_mp4_artist_credits(
                     audio.tags, secondary_artists, featured_artists, producers
                 )
-                track = d.meta_track.text().strip()
-                if track:
-                    track_number, separator, total_tracks = track.partition('/')
-                    audio.tags['trkn'] = [(
-                        int(track_number),
-                        int(total_tracks) if separator and total_tracks else 0,
-                    )]
+                parsed_track = self._parse_track_numbers(track)
+                if parsed_track is not None:
+                    audio.tags["trkn"] = [parsed_track]
                 else:
-                    audio.tags.pop('trkn', None)
-                cover = self.new_cover_data if self.new_cover_data else self.original_cover
+                    audio.tags.pop("trkn", None)
                 if cover:
+                    raw_cover = bytes(cover)
                     image_format = (
                         MP4Cover.FORMAT_PNG
-                        if self._cover_mime_type(cover) == "image/png"
+                        if self._cover_mime_type(raw_cover) == "image/png"
                         else MP4Cover.FORMAT_JPEG
                     )
-                    audio.tags['covr'] = [
-                        MP4Cover(cover, imageformat=image_format)
+                    audio.tags["covr"] = [
+                        MP4Cover(raw_cover, imageformat=image_format)
                     ]
                 else:
-                    audio.tags.pop('covr', None)
+                    audio.tags.pop("covr", None)
                 audio.save()
-            else:
-                raise ValueError(f"Metadata editing is not supported for {ext or 'this file type'}.")
+
+            # Verify the written file is intact and still decodable before touching the original
+            self._verify_audio_file_integrity(temp_path, ext)
+
+            # Release any open background progressive decoder handle on the target file
+            if hasattr(self, "audio") and hasattr(self.audio, "release_file_handle"):
+                self.audio.release_file_handle(file_path)
+
+            last_err = None
+            for attempt in range(6):
+                try:
+                    os.replace(temp_path, file_path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.1)
+            if last_err is not None:
+                raise last_err
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+
+    def save_metadata(self):
+        file_path = self._current_media_path
+        if self._is_video_mode or not file_path:
+            QMessageBox.warning(self, "Warning", "Load an audio file before saving metadata.")
+            return
+        try:
+            d = self.dashboard
+            secondary_artists = d.get_metadata_artists("secondary")
+            featured_artists = d.get_metadata_artists("featured")
+            producers = d.get_metadata_credits("producer")
+            year = self._metadata_year_value()
+            genre = d.meta_genre.currentText().strip()
+            cover = self.new_cover_data if self.new_cover_data else self.original_cover
+
+            self._write_metadata_atomically(
+                file_path,
+                title=d.meta_title.text(),
+                artist=d.meta_artist.text(),
+                album=d.meta_album.text(),
+                year=year,
+                genre=genre,
+                track=d.meta_track.text(),
+                comment=d.meta_comment.toPlainText(),
+                secondary_artists=secondary_artists,
+                featured_artists=featured_artists,
+                producers=producers,
+                cover=cover,
+            )
 
             if self.new_cover_data:
                 self.original_cover = self.new_cover_data
                 self.new_cover_data = None
+
+            # Refresh in-app state, artwork, template stage, and sidebar seamlessly
+            # without interrupting or restarting playback.
+            (
+                tagged_artist,
+                tagged_title,
+                saved_secondary,
+                saved_featured,
+            ) = self._read_tagged_title_artist(file_path)
+            guessed_artist, guessed_title = self.lyrics_engine.guess_artist_title(file_path)
+            primary_artist = tagged_artist or guessed_artist or ""
+            display_title = tagged_title or guessed_title or os.path.basename(file_path)
+            self._current_primary_artist = primary_artist
+            self._current_secondary_artists = saved_secondary
+            self._current_featured_artists = saved_featured
+            self._current_artist = primary_artist
+            self._current_title = display_title
+            self.dashboard.title_label.setText(display_title)
+            self.dashboard.artist_label.setText(
+                self._format_artist_display(
+                    primary_artist, saved_secondary, saved_featured
+                )
+            )
+            self._load_cover_art(file_path)
+            self.setWindowTitle(f"Nyimbo - {display_title}")
+            self.dashboard.template_stage._shown = None
+            if self.dashboard.template_stage.isVisible():
+                self.dashboard.template_stage._refresh()
+            self.playlist_panel.refresh_item_metadata(file_path)
+
             QMessageBox.information(self, "Success", "Metadata saved!")
-            self.load_audio(file_path)
             self.content_stack.setCurrentIndex(0)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Save failed: {str(e)}")
@@ -2072,6 +2316,7 @@ class MainWindow(QMainWindow):
         self._lyrics_sync_active = True
         self._lyrics_sync_song_finished = False
         self.video_widget.controls_overlay.hide()
+        self.video_widget.lyrics_overlay.hide()
         dialog_parent = (
             self._floating_video_window
             if self._floating_video_window is not None
@@ -2086,6 +2331,14 @@ class MainWindow(QMainWindow):
             start_playback=self._start_lyrics_sync_playback,
             pause_playback=self._pause_lyrics_sync_playback,
             is_song_done=self._is_lyrics_sync_song_done,
+            title=self.dashboard.title_label.text(),
+            artist=self.dashboard.artist_label.text(),
+            cover_data=self.current_cover_data,
+            get_duration=self._get_lyrics_sync_duration,
+            seek_to=self._seek_lyrics_sync_position,
+            resume_playback=self._resume_lyrics_sync_playback,
+            is_playing=self._is_media_playing,
+            get_visualizer=self._get_lyrics_sync_visualizer,
         )
         dialog.check_online_requested.connect(
             lambda: self.check_online_lyrics(dialog)
@@ -2099,6 +2352,7 @@ class MainWindow(QMainWindow):
                 and self._lyrics_worker.sync_dialog is dialog
             ):
                 self._cancel_lyrics_fetch()
+            self.video_widget._sync_video_overlays()
 
         song_finished = self._lyrics_sync_song_finished
         self._lyrics_sync_song_finished = False
@@ -2149,6 +2403,32 @@ class MainWindow(QMainWindow):
         if self._audio_loaded:
             return max(0.0, float(self.audio.get_position()))
         return 0.0
+
+    def _get_lyrics_sync_duration(self):
+        if self._is_video_mode:
+            return max(0.0, float(self.video_engine.duration or 0.0))
+        if self._audio_loaded:
+            return max(0.0, float(self.audio.duration or 0.0))
+        return 0.0
+
+    def _seek_lyrics_sync_position(self, target_seconds: float):
+        target = max(0.0, float(target_seconds))
+        self.seek_pending = None
+        if self._is_video_mode:
+            self.video_engine.seek(target)
+            if self._audio_loaded:
+                self.audio.seek(target)
+        elif self._audio_loaded:
+            self.audio.seek(target)
+
+    def _resume_lyrics_sync_playback(self):
+        if not self._is_media_playing():
+            self.toggle_playback()
+
+    def _get_lyrics_sync_visualizer(self):
+        if self._audio_loaded and self.audio.is_playing:
+            return self.audio.get_visualizer_data()
+        return None, 0.0
 
     def _is_media_playing(self):
         return (
@@ -2312,7 +2592,9 @@ class MainWindow(QMainWindow):
         self._last_current_time_text = "00:00"
         self._last_slider_value = 0
         self.dashboard.progress_slider.clear_spectrum()
+        self.dashboard.template_stage.clear_audio_levels()
         self.header.set_play_icon(self.header.icon("play.png"))
+        self._sync_taskbar_playback_state(False)
         self.setWindowTitle(f"Nyimbo - Loading {os.path.basename(file_path)}")
         self.statusbar.showMessage(f"Loading {os.path.basename(file_path)}...")
 
@@ -2330,6 +2612,7 @@ class MainWindow(QMainWindow):
                 self.toggle_video_popout(position=popout_position)
             return
 
+        self._sync_media_mode_ui(False)
         self.content_stack.setCurrentIndex(0)
         self.dashboard.set_song_info_visible(True)
         self.dashboard.title_label.setText(os.path.basename(file_path))
@@ -2338,7 +2621,7 @@ class MainWindow(QMainWindow):
         dpr = self.dashboard.cover_label.devicePixelRatioF()
         self.dashboard.cover_label.setPixmap(
             high_quality_cover_pixmap(
-                resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
+                resource_path("assets/icons/song.png"), 44, 44, dpr=dpr
             )
         )
         worker = AudioDecodeWorker(request_id, file_path, progressive=True)
@@ -2351,6 +2634,7 @@ class MainWindow(QMainWindow):
     def _on_video_spectrum_changed(self, levels, beat_level):
         self.dashboard.progress_slider.set_spectrum(levels)
         self.dashboard.progress_slider.set_beat_level(beat_level)
+        self.dashboard.template_stage.set_audio_levels(levels, beat_level)
 
     @pyqtSlot(int, str, object, str)
     def _on_audio_decoded(self, request_id, file_path, decoded, error):
@@ -2377,10 +2661,16 @@ class MainWindow(QMainWindow):
             return
         self._finish_media_load(file_path, self._pending_audio_autoplay)
 
+    def _sync_media_mode_ui(self, is_video: bool):
+        is_video = bool(is_video)
+        self.header.set_video_mode(is_video)
+        self.dashboard.cover_label.setVisible(not is_video)
+
     def _finish_media_load(self, file_path, autoplay):
         display_name = os.path.basename(file_path)
         if self._is_video_mode:
             display_name = os.path.basename(self.video_engine.video_path)
+        self._sync_media_mode_ui(self._is_video_mode)
         self.content_stack.setCurrentIndex(1 if self._is_video_mode else 0)
         self.header.view_lyrics_btn.setText("Lyrics")
         self.playlist_panel.set_playing_path(file_path)
@@ -2403,10 +2693,15 @@ class MainWindow(QMainWindow):
         self._current_artist = primary_artist
         self._current_title = title or ""
         if self._is_video_mode:
+            self.current_cover_data = None
             self.dashboard.song_info.hide()
             self.dashboard.cover_label.clear()
-            self.dashboard.title_label.clear()
-            self.dashboard.artist_label.clear()
+            self.dashboard.title_label.setText(title or display_name)
+            self.dashboard.artist_label.setText(
+                self._format_artist_display(
+                    primary_artist, secondary_artists, featured_artists
+                ) or "Video"
+            )
         else:
             self.dashboard.set_song_info_visible(True)
             self.dashboard.title_label.setText(title or display_name)
@@ -2558,6 +2853,7 @@ class MainWindow(QMainWindow):
             
             self.timer.start()
             self.header.set_play_icon(self.header.icon("pause.png"))
+            self._sync_taskbar_playback_state(True)
             self._video_started = True
         else:
             # Audio only
@@ -2566,17 +2862,12 @@ class MainWindow(QMainWindow):
                 self.content_stack.setCurrentIndex(0)
                 self.timer.start()
                 self.header.set_play_icon(self.header.icon("pause.png"))
+                self._sync_taskbar_playback_state(True)
                 self._audio_started = True
 
     def show_lyrics_view(self):
         if self._is_video_mode:
-            target_index = (
-                1 if self.header.view_lyrics_btn.text() == "Video" else 0
-            )
-            self.content_stack.setCurrentIndex(target_index)
-            self.header.view_lyrics_btn.setText(
-                "Video" if target_index == 0 else "Lyrics"
-            )
+            self.content_stack.setCurrentIndex(1)
             return
         self.content_stack.setCurrentIndex(0)
 
@@ -2954,7 +3245,7 @@ class MainWindow(QMainWindow):
         cover_data = self._extract_cover_art_bytes(file_path)
         if cover_data:
             pixmap = high_quality_cover_pixmap(
-                cover_data, 56, 56, dpr=dpr, crop_square=True
+                cover_data, 44, 44, dpr=dpr, crop_square=True
             )
             if not pixmap.isNull():
                 self.dashboard.cover_label.setPixmap(pixmap)
@@ -2963,7 +3254,7 @@ class MainWindow(QMainWindow):
         self.current_cover_data = None
         self.dashboard.cover_label.setPixmap(
             high_quality_cover_pixmap(
-                resource_path("assets/icons/song.png"), 56, 56, dpr=dpr
+                resource_path("assets/icons/song.png"), 44, 44, dpr=dpr
             )
         )
     
@@ -2976,6 +3267,7 @@ class MainWindow(QMainWindow):
             self.header.set_play_icon(
                 QIcon(resource_path(f"assets/icons/{icon_name}"))
             )
+            self._sync_taskbar_playback_state(self._pending_audio_autoplay)
             return
 
         if self._is_video_mode:
@@ -2989,7 +3281,9 @@ class MainWindow(QMainWindow):
                 )
                 self.timer.stop()
                 self.dashboard.progress_slider.clear_spectrum()
+                self.dashboard.template_stage.clear_audio_levels()
                 self.header.set_play_icon(self.header.icon("play.png"))
+                self._sync_taskbar_playback_state(False)
                 self._video_started = False
                 self._audio_started = False
             else:
@@ -3006,6 +3300,7 @@ class MainWindow(QMainWindow):
                     self._audio_started = True
                 self.timer.start()
                 self.header.set_play_icon(self.header.icon("pause.png"))
+                self._sync_taskbar_playback_state(True)
                 self._video_started = True
                 
                 if self._lyrics_pending_fetch:
@@ -3028,7 +3323,9 @@ class MainWindow(QMainWindow):
             )
             self.timer.stop()
             self.dashboard.progress_slider.clear_spectrum()
+            self.dashboard.template_stage.clear_audio_levels()
             self.header.set_play_icon(self.header.icon("play.png"))
+            self._sync_taskbar_playback_state(False)
             self._audio_started = False
         else:
             first_play = not self.audio.started
@@ -3041,6 +3338,7 @@ class MainWindow(QMainWindow):
                 self.audio.resume()
             self.timer.start()
             self.header.set_play_icon(self.header.icon("pause.png"))
+            self._sync_taskbar_playback_state(True)
             self.show_lyrics_view()
             if not self._dashboard_template_id:
                 self.choose_dashboard_template()
@@ -3065,14 +3363,17 @@ class MainWindow(QMainWindow):
         self.audio.stop()
         self.video_engine.stop()
         self._is_video_mode = False
+        self._sync_media_mode_ui(False)
         self._audio_loaded = False
         self._video_started = False
         self._audio_started = False
         self.header.set_play_icon(self.header.icon("play.png"))
+        self._sync_taskbar_playback_state(False)
         self.floating_lyrics.clear_lyrics()
         self.floating_lyrics.hide()
         self.dashboard.progress_slider.setValue(0)
         self.dashboard.progress_slider.clear_spectrum()
+        self.dashboard.template_stage.clear_audio_levels()
         self.dashboard.current_time.setText("00:00")
         self._last_current_time_text = "00:00"
         self._last_slider_value = 0
@@ -3107,6 +3408,7 @@ class MainWindow(QMainWindow):
         if not self.timer.isActive():
             self.timer.start()
             self.header.set_play_icon(self.header.icon("pause.png"))
+            self._sync_taskbar_playback_state(True)
     
     def on_slider_pressed(self): pass
     
@@ -3156,7 +3458,8 @@ class MainWindow(QMainWindow):
     def _on_video_position_changed(self, position):
         """Drive video captions from each rendered frame's timestamp."""
         if (
-            not self.video_widget.is_captions_enabled()
+            self._lyrics_sync_active
+            or not self.video_widget.is_captions_enabled()
             or not self.lyrics_engine.has_lyrics()
         ):
             return
@@ -3200,10 +3503,13 @@ class MainWindow(QMainWindow):
         )
         ui_active = self._is_ui_actively_visible()
 
+        current_levels = None
+        current_beat = 0.0
         if self._audio_loaded and self.audio.is_playing and (ui_active or recording):
-            levels, beat_level = self.audio.get_visualizer_data()
-            self.dashboard.progress_slider.set_spectrum(levels)
-            self.dashboard.progress_slider.set_beat_level(beat_level)
+            current_levels, current_beat = self.audio.get_visualizer_data()
+            self.dashboard.progress_slider.set_spectrum(current_levels)
+            self.dashboard.progress_slider.set_beat_level(current_beat)
+            self.dashboard.template_stage.set_audio_levels(current_levels, current_beat)
 
         if self._is_video_mode:
             self._on_video_position_changed(pos)
@@ -3261,7 +3567,14 @@ class MainWindow(QMainWindow):
                     self.floating_lyrics.update_lyrics(current_text, prev_text, nxt_text)
 
         if recording:
-            self.video_recorder.write_frame(current_text, prev_text, nxt_text, position_seconds=pos)
+            self.video_recorder.write_frame(
+                current_text,
+                prev_text,
+                nxt_text,
+                position_seconds=pos,
+                spectrum=current_levels,
+                beat_level=current_beat,
+            )
 
     def _on_song_finished(self):
         if self._lyrics_sync_active:
@@ -3316,6 +3629,8 @@ class MainWindow(QMainWindow):
 
         self.audio.stop()
         self.video_engine.stop()
+        if hasattr(self, "_sync_taskbar_playback_state"):
+            self._sync_taskbar_playback_state(False)
         self._advance_to_next(auto=True)
 
     def _default_video_export_path(self, song_title):
@@ -3673,6 +3988,7 @@ class MainWindow(QMainWindow):
                 f"{self.video_recorder.last_error or ''}",
             )
         self.audio.cleanup()
+        self._taskbar_toolbar.cleanup()
         event.accept()
 
     @pyqtSlot(bool, str)

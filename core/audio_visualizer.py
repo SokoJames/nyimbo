@@ -14,11 +14,15 @@ def _visualizer_plan(sample_count: int, sample_rate: int):
 
     upper_frequency = min(16000.0, sample_rate / 2)
     edges = np.geomspace(45.0, upper_frequency, SPECTRUM_BAR_COUNT + 1)
+    max_bin = len(frequencies) - 1
+    bin_hz = float(sample_rate) / max(1, sample_count)
     band_slices = []
     for index in range(SPECTRUM_BAR_COUNT):
         start = int(np.searchsorted(frequencies, edges[index], side="left"))
         end = int(np.searchsorted(frequencies, edges[index + 1], side="left"))
-        band_slices.append((start, end))
+        center_freq = float(np.sqrt(edges[index] * edges[index + 1]))
+        center_bin = min(float(max_bin), max(0.0, center_freq / bin_hz))
+        band_slices.append((start, end, center_bin))
 
     bass_start = int(np.searchsorted(frequencies, 45.0, side="left"))
     bass_end = int(np.searchsorted(frequencies, 180.0, side="right"))
@@ -43,12 +47,18 @@ def analyze_audio_chunk(samples, sample_rate, previous_bass_level=0.0):
     )
     spectrum = np.abs(np.fft.rfft(mono * window))
     spectrum *= scale
+    max_bin = len(spectrum) - 1
 
     levels = np.zeros(SPECTRUM_BAR_COUNT, dtype=np.float32)
-    for index, (start, end) in enumerate(band_slices):
+    for index, (start, end, center_bin) in enumerate(band_slices):
         if end > start:
             peak = float(np.max(spectrum[start:end]))
-            levels[index] = np.sqrt(min(1.0, peak * 1.5))
+        else:
+            lo = min(max_bin, int(center_bin))
+            hi = min(max_bin, lo + 1)
+            frac = center_bin - lo
+            peak = float(spectrum[lo]) * (1.0 - frac) + float(spectrum[hi]) * frac
+        levels[index] = np.sqrt(min(1.0, peak * 1.5))
 
     if bass_end > bass_start:
         bass = spectrum[bass_start:bass_end]

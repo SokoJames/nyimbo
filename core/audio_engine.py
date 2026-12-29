@@ -7,6 +7,7 @@ file-backed mixer) means nothing keeps an OS file handle open on the track
 while it plays, and it gives us access to raw samples so the Equalizer can
 filter them in real time before they reach the speakers.
 """
+import os
 import threading
 import numpy as np
 import sounddevice as sd
@@ -129,6 +130,17 @@ class _ProgressiveAudioData:
         finally:
             self._close_generator()
 
+    def finish_decoding(self, timeout: float = 5.0):
+        """Wait for background progressive decode to finish and close the OS file handle."""
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if not self.done:
+            self.cancel()
+        else:
+            self._thread = None
+            self._close_generator()
+
     def cancel(self):
         self._cancel.set()
         thread = self._thread
@@ -161,6 +173,17 @@ class AudioDecodeWorker(QRunnable):
         self.progressive = bool(progressive)
         self.signals = AudioDecodeSignals()
         self._cancelled = False
+
+    def finish_decoding(self, timeout: float = 5.0):
+        """Wait for background progressive decode to finish and close the OS file handle."""
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if not self.done:
+            self.cancel()
+        else:
+            self._thread = None
+            self._close_generator()
 
     def cancel(self):
         self._cancelled = True
@@ -249,6 +272,30 @@ class AudioEngine:
         self._progressive = None
         if prog is not None:
             prog.cancel()
+
+    def release_file_handle(self, file_path: str = None, timeout: float = 5.0):
+        """Ensure no background decoder keeps an open OS handle on file_path."""
+        prog = self._progressive
+        if prog is None:
+            return
+        if file_path is not None:
+            try:
+                if os.path.normcase(os.path.abspath(prog.file_path)) != os.path.normcase(
+                    os.path.abspath(file_path)
+                ):
+                    return
+            except Exception:
+                pass
+        prog.finish_decoding(timeout=timeout)
+        samples, decoded_frames, done = prog.snapshot()
+        with self._lock:
+            if self._progressive is prog:
+                if done and decoded_frames > 0:
+                    self._samples = samples[:decoded_frames]
+                    self.duration = (
+                        decoded_frames / self._samplerate if self._samplerate else 0.0
+                    )
+                self._progressive = None
 
     def _ensure_stream(self, samplerate, channels):
         if (

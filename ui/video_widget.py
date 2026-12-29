@@ -2,11 +2,11 @@ import re
 from functools import lru_cache
 
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QToolButton,
+    QApplication, QFrame, QWidget, QVBoxLayout, QHBoxLayout, QToolButton,
 )
 from PyQt6.QtCore import Qt, QTimer, QEvent, QPoint, QRect, QSize, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+    QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 
@@ -259,41 +259,81 @@ class VideoControlOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # Sleek dark frosted pill with solid translucent alpha so the entire
+        # hitbox is clickable on Windows layered windows (note: never use
+        # rgba(..., 1) in QSS because Qt parses 1 as 1.0 opaque!).
         self.setStyleSheet(
-            "QWidget { background: transparent; }"
-            "QToolButton { background: transparent; border: none; border-radius: 0px; padding: 4px; }"
-            "QToolButton:hover, QToolButton:pressed, QToolButton:checked { background: transparent; }"
+            "QFrame#videoControlPill {"
+            " background-color: rgba(15, 15, 18, 175);"
+            " border: 1px solid rgba(255, 255, 255, 28);"
+            " border-radius: 10px;"
+            "}"
+            "QToolButton {"
+            " background-color: transparent;"
+            " border: none;"
+            " border-radius: 7px;"
+            " padding: 4px;"
+            " outline: none;"
+            "}"
+            "QToolButton:hover {"
+            " background-color: rgba(255, 255, 255, 36);"
+            "}"
+            "QToolButton:pressed {"
+            " background-color: rgba(255, 255, 255, 58);"
+            "}"
+            "QToolButton:checked {"
+            " background-color: rgba(255, 255, 255, 26);"
+            "}"
+            "QToolButton:checked:hover {"
+            " background-color: rgba(255, 255, 255, 48);"
+            "}"
         )
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._pill = QFrame(self)
+        self._pill.setObjectName("videoControlPill")
+        outer.addWidget(self._pill)
+
+        layout = QHBoxLayout(self._pill)
+        layout.setContentsMargins(6, 5, 6, 5)
         layout.setSpacing(4)
 
-        self.popout_button = QToolButton(self)
-        self.popout_button.setFixedSize(38, 38)
-        self.popout_button.setIconSize(QSize(30, 30))
+        self.popout_button = QToolButton(self._pill)
+        self.popout_button.setFixedSize(34, 34)
+        self.popout_button.setIconSize(QSize(20, 20))
+        self.popout_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.popout_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_button.setToolTip("Pop video out")
         self.popout_button.setAccessibleName("Pop video out")
         layout.addWidget(self.popout_button)
 
-        self.captions_button = QToolButton(self)
-        self.captions_button.setFixedSize(38, 38)
-        self.captions_button.setIconSize(QSize(30, 30))
+        self.captions_button = QToolButton(self._pill)
+        self.captions_button.setFixedSize(34, 34)
+        self.captions_button.setIconSize(QSize(20, 20))
+        self.captions_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.captions_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.captions_button.setCheckable(True)
         layout.addWidget(self.captions_button)
 
-        self.edit_lyrics_button = QToolButton(self)
-        self.edit_lyrics_button.setFixedSize(38, 38)
-        self.edit_lyrics_button.setIconSize(QSize(30, 30))
+        self.edit_lyrics_button = QToolButton(self._pill)
+        self.edit_lyrics_button.setFixedSize(34, 34)
+        self.edit_lyrics_button.setIconSize(QSize(20, 20))
+        self.edit_lyrics_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.edit_lyrics_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_lyrics_button.setIcon(
-            outlined_icon("edit", "#ffffff", "#000000")
+            outlined_icon("edit", "#f5f5f5", "#101014")
         )
         self.edit_lyrics_button.setToolTip("Edit video lyrics")
         self.edit_lyrics_button.setAccessibleName("Edit video lyrics")
         layout.addWidget(self.edit_lyrics_button)
 
-        self.fullscreen_button = QToolButton(self)
-        self.fullscreen_button.setFixedSize(38, 38)
-        self.fullscreen_button.setIconSize(QSize(30, 30))
+        self.fullscreen_button = QToolButton(self._pill)
+        self.fullscreen_button.setFixedSize(34, 34)
+        self.fullscreen_button.setIconSize(QSize(20, 20))
+        self.fullscreen_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.fullscreen_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fullscreen_button.setToolTip("Full screen")
         self.fullscreen_button.setAccessibleName("Full screen")
         layout.addWidget(self.fullscreen_button)
@@ -328,7 +368,7 @@ class VideoControlOverlay(QWidget):
         enabled = bool(enabled)
         self.captions_button.setChecked(enabled)
         self.captions_button.setIcon(
-            outlined_icon("captions_on" if enabled else "captions_off")
+            outlined_icon("captions_on" if enabled else "captions_off", "#f5f5f5", "#101014")
         )
         label = (
             "Disable video lyrics (captions)"
@@ -340,7 +380,7 @@ class VideoControlOverlay(QWidget):
 
     def set_detached(self, detached):
         self.popout_button.setIcon(
-            outlined_icon("return" if detached else "popout")
+            outlined_icon("return" if detached else "popout", "#f5f5f5", "#101014")
         )
         self.popout_button.setToolTip(
             "Return to Nyimbo" if detached else "Pop video out"
@@ -352,7 +392,7 @@ class VideoControlOverlay(QWidget):
     def set_fullscreen(self, fullscreen):
         self.fullscreen_button.setVisible(not fullscreen)
         self.fullscreen_button.setIcon(
-            outlined_icon("exit_fullscreen" if fullscreen else "fullscreen")
+            outlined_icon("exit_fullscreen" if fullscreen else "fullscreen", "#f5f5f5", "#101014")
         )
         self.fullscreen_button.setToolTip(
             "Exit full screen" if fullscreen else "Full screen"
@@ -360,6 +400,7 @@ class VideoControlOverlay(QWidget):
         self.fullscreen_button.setAccessibleName(
             "Exit full screen" if fullscreen else "Full screen"
         )
+        self.adjustSize()
 
 
 class VideoWidget(QWidget):
@@ -376,25 +417,43 @@ class VideoWidget(QWidget):
         self.setObjectName("videoWidget")
         self.setMinimumSize(320, 180)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("QWidget#videoWidget { background-color: #000000; border: none; }")
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
+        self.setPalette(palette)
+        self.setAutoFillBackground(True)
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         
         self.video_surface = QVideoWidget()
         self.video_surface.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
         self.video_surface.setStyleSheet(
             "QVideoWidget { background-color: #000000; border: none; padding: 0px; }"
         )
+        surface_palette = self.video_surface.palette()
+        surface_palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
+        self.video_surface.setPalette(surface_palette)
+        self.video_surface.setAutoFillBackground(True)
         self.video_surface.setMinimumSize(320, 180)
         self.video_surface.setMouseTracking(True)
         layout.addWidget(self.video_surface)
         # Some media backends leave a one-pixel bright seam at the video
-        # surface's right edge when scaling to the widget bounds.
+        # surface's right edge when scaling to the widget bounds; ensure the
+        # mask itself paints pure black via WA_StyledBackground + palette.
         self._video_edge_mask = QWidget(self.video_surface)
         self._video_edge_mask.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents
         )
+        self._video_edge_mask.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
+        )
         self._video_edge_mask.setStyleSheet("background-color: #000000; border: none;")
+        mask_palette = self._video_edge_mask.palette()
+        mask_palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
+        self._video_edge_mask.setPalette(mask_palette)
+        self._video_edge_mask.setAutoFillBackground(True)
         self._video_edge_mask.raise_()
         self.video_surface.installEventFilter(self)
         self.video_size = QSize()
@@ -406,6 +465,8 @@ class VideoWidget(QWidget):
         self.controls_overlay = VideoControlOverlay(self)
         self.controls_overlay.setMouseTracking(True)
         self.controls_overlay.installEventFilter(self)
+        self.controls_overlay._pill.setMouseTracking(True)
+        self.controls_overlay._pill.installEventFilter(self)
         for button in (
             self.controls_overlay.popout_button,
             self.controls_overlay.captions_button,
@@ -476,7 +537,12 @@ class VideoWidget(QWidget):
                 if hasattr(self, "lyrics_overlay"):
                     self.lyrics_overlay.hide()
                     self.controls_overlay.hide()
-        elif watched is self.controls_overlay or watched.parent() is self.controls_overlay:
+        elif (
+            watched is self.controls_overlay
+            or watched is self.controls_overlay._pill
+            or watched.parent() is self.controls_overlay
+            or watched.parent() is self.controls_overlay._pill
+        ):
             if event.type() == QEvent.Type.Enter:
                 if not self._is_fullscreen:
                     self._controls_hide_timer.stop()
@@ -494,19 +560,38 @@ class VideoWidget(QWidget):
     def set_detached(self, detached):
         self._is_detached = bool(detached)
         self.controls_overlay.set_detached(self._is_detached)
+        self._update_aspect_ratio_mode()
         self._schedule_overlay_sync()
+
+    def _update_aspect_ratio_mode(self):
+        # Always preserve native aspect ratio (like YouTube) so videos of any
+        # resolution (4:3, 16:9, 21:9, 9:16) fit cleanly inside the pure-black
+        # theater stage without cropping or stretching.
+        if self.video_surface.aspectRatioMode() != Qt.AspectRatioMode.KeepAspectRatio:
+            self.video_surface.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
 
     def _on_application_state_changed(self, _state):
         self._sync_video_overlays()
 
     def _application_can_show_overlays(self):
-        if self._is_detached:
-            return True
         app = QApplication.instance()
-        return (
-            app is None
-            or app.applicationState() == Qt.ApplicationState.ApplicationActive
-        )
+        if app is not None:
+            if app.activeModalWidget() is not None:
+                return False
+            if not self._is_detached:
+                if app.applicationState() != Qt.ApplicationState.ApplicationActive:
+                    return False
+                active_win = app.activeWindow()
+                host_win = self.window()
+                if (
+                    active_win is not None
+                    and host_win is not None
+                    and active_win is not host_win
+                    and active_win is not self.controls_overlay
+                    and active_win is not self.lyrics_overlay
+                ):
+                    return False
+        return True
 
     def set_fullscreen(self, fullscreen):
         self._is_fullscreen = bool(fullscreen)
@@ -523,6 +608,7 @@ class VideoWidget(QWidget):
         if size == self.video_size:
             return
         self.video_size = QSize(size)
+        self._update_aspect_ratio_mode()
         self.video_size_changed.emit(QSize(size))
         self._schedule_overlay_sync()
 
@@ -578,10 +664,10 @@ class VideoWidget(QWidget):
         ):
             self.controls_overlay.hide()
             return
-        content_rect = self._video_content_rect()
-        origin = self.video_surface.mapToGlobal(content_rect.topLeft())
-        x = origin.x() + content_rect.width() - self.controls_overlay.width() - 12
-        y = origin.y() + 12
+        surface_rect = self.video_surface.rect()
+        origin = self.video_surface.mapToGlobal(surface_rect.topLeft())
+        x = origin.x() + surface_rect.width() - self.controls_overlay.width() - 14
+        y = origin.y() + 14
         geometry = QRect(QPoint(x, y), self.controls_overlay.size())
         changed = self.controls_overlay.geometry() != geometry
         if changed:
@@ -599,6 +685,11 @@ class VideoWidget(QWidget):
     def _video_content_rect(self):
         surface_rect = self.video_surface.rect()
         if self.video_size.width() <= 0 or self.video_size.height() <= 0:
+            return surface_rect
+        if (
+            self.video_surface.aspectRatioMode()
+            == Qt.AspectRatioMode.KeepAspectRatioByExpanding
+        ):
             return surface_rect
         scale = min(
             surface_rect.width() / self.video_size.width(),
