@@ -417,6 +417,49 @@ class LoopSectionUiAndPlaybackTests(unittest.TestCase):
             win.close()
             win.deleteLater()
 
+    def test_cover_art_click_triggers_metadata_and_floating_timestamp_has_no_box(self):
+        win = MainWindow()
+        try:
+            self.assertFalse(hasattr(win.header, "view_info_btn"))
+            called = []
+            win.show_metadata_panel = lambda: called.append("meta")
+            win.dashboard.cover_label.clicked.emit()
+            self.assertEqual(called, ["meta"])
+
+            # Floating timestamp shows fixed-format MM:SS – MM:SS with zero QToolTip
+            win.resize(1000, 600)
+            win.show()
+            slider = win.dashboard.progress_slider
+            slider.set_duration(240.0)
+            slider.set_loop_range(0.4, 0.6)
+            slider._show_loop_tooltip(slider._ratio_to_x(0.4), active_handle="start")
+            self.assertIsNotNone(slider._floating_time)
+            self.assertTrue(slider._floating_time.isVisible())
+            self.assertEqual(slider._floating_time._text, "01:36 – 02:24")
+            w1 = slider._floating_time.width()
+
+            slider.set_loop_range(0.42, 0.68)
+            slider._show_loop_tooltip(slider._ratio_to_x(0.68), active_handle="end")
+            self.assertEqual(slider._floating_time._text, "01:41 – 02:43")
+            self.assertEqual(slider._floating_time.width(), w1)
+
+            slider._hide_floating_text()
+            self.assertFalse(slider._floating_time.isVisible())
+
+            # Top-right View Lyrics button is hidden on Lyrics/Video and shown on secondary pages
+            self.assertFalse(hasattr(win.header, "view_lyrics_btn"))
+            win.content_stack.setCurrentIndex(0)
+            self.assertTrue(win.dashboard.view_lyrics_btn.isHidden())
+            for page_idx in (2, 3, 4, 5):  # Metadata, About, Equalizer, Templates
+                win.content_stack.setCurrentIndex(page_idx)
+                self.assertFalse(win.dashboard.view_lyrics_btn.isHidden())
+            win.dashboard.view_lyrics_btn.click()
+            self.assertEqual(win.content_stack.currentIndex(), 0)
+            self.assertTrue(win.dashboard.view_lyrics_btn.isHidden())
+        finally:
+            win.close()
+            win.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

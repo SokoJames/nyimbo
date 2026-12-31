@@ -7,9 +7,12 @@ from PyQt6.QtWidgets import (
     QLineEdit,
 )
 from PyQt6.QtCore import (
-    Qt, QSize, QObject, QRunnable, QThreadPool, QTimer, pyqtSignal, pyqtSlot,
+    Qt, QSize, QPointF, QRectF, QObject, QRunnable, QThreadPool, QTimer, pyqtSignal, pyqtSlot,
 )
-from PyQt6.QtGui import QColor, QFont, QIcon, QPixmap, QPainter, QImage, QPalette
+from PyQt6.QtGui import (
+    QBrush, QColor, QConicalGradient, QFont, QFontMetrics, QIcon, QPixmap,
+    QPainter, QPainterPath, QPen, QImage, QPalette,
+)
 from core.utils import high_quality_cover_pixmap, high_quality_icon, resource_path
 from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, APIC
@@ -305,16 +308,8 @@ class AlbumDelegate(QStyledItemDelegate):
 
     def _paint_disc_header(self, painter, option, index):
         painter.save()
-        style = option.widget.style() if option.widget else None
-        if style:
-            style_option = QStyleOptionViewItem(option)
-            style_option.text = ""
-            style.drawControl(
-                style.ControlElement.CE_ItemViewItem,
-                style_option,
-                painter,
-                option.widget,
-            )
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
         disc_info = (
             index.data(self.disc_info_role)
@@ -324,46 +319,167 @@ class AlbumDelegate(QStyledItemDelegate):
         disc_num = disc_info.get("disc_number", 1)
         song_count = disc_info.get("song_count", 0)
         expanded = disc_info.get("expanded", True)
-        chevron = "▾" if expanded else "▸"
-        label = index.data(Qt.ItemDataRole.DisplayRole) or f"Disk {disc_num}"
+        label = index.data(Qt.ItemDataRole.DisplayRole) or f"Disc {disc_num}"
 
-        rect = option.rect.adjusted(10, 0, -12, 0)
         palette = option.palette
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_light = bool(self.panel and self.panel._is_light_theme())
-        selected_color = (
-            QColor("#000000")
-            if is_light
-            else palette.highlightedText().color()
-        )
-        text_color = selected_color if selected else palette.text().color()
-        meta_color = (
-            selected_color
-            if selected
-            else palette.placeholderText().color()
+        is_playing_disc = bool(
+            self.panel
+            and hasattr(self.panel, "_is_playing_disc_index")
+            and self.panel._is_playing_disc_index(index)
         )
 
-        title_font = QFont(option.font)
-        title_font.setBold(True)
-        painter.setFont(title_font)
-        painter.setPen(text_color)
-        painter.drawText(
-            rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"{chevron}  {label}",
-        )
+        card = QRectF(option.rect).adjusted(2.0, 5.0, -2.0, -3.0)
+        if is_light:
+            if is_playing_disc:
+                card_bg = QColor(0, 0, 0, 24 if (hovered or selected) else 18)
+                card_border = QColor(0, 0, 0, 44 if (hovered or selected) else 32)
+            else:
+                card_bg = QColor(0, 0, 0, 22 if (hovered or selected) else 11)
+                card_border = QColor(0, 0, 0, 34 if (hovered or selected) else 20)
+            pill_bg = QColor(0, 0, 0, 18 if is_playing_disc else 14)
+            text_color = QColor("#111113" if is_playing_disc else "#18181b")
+            meta_color = QColor("#45454c" if is_playing_disc else "#5a5a62")
+            chevron_color = QColor(24, 24, 27, 195 if (expanded or is_playing_disc) else 125)
+            accent_color = QColor(20, 20, 22, 220)
+        else:
+            if is_playing_disc:
+                card_bg = QColor(255, 255, 255, 26 if (hovered or selected) else 18)
+                card_border = QColor(255, 255, 255, 48 if (hovered or selected) else 34)
+            else:
+                card_bg = QColor(255, 255, 255, 22 if (hovered or selected) else 11)
+                card_border = QColor(255, 255, 255, 34 if (hovered or selected) else 18)
+            pill_bg = QColor(255, 255, 255, 22 if is_playing_disc else 16)
+            text_color = QColor("#ffffff" if is_playing_disc else "#f0f0f2")
+            meta_color = QColor("#b8b8c0" if is_playing_disc else "#9a9aa2")
+            chevron_color = QColor(245, 245, 248, 210 if (expanded or is_playing_disc) else 120)
+            accent_color = QColor(255, 255, 255, 230)
 
+        # 1. Frosted rounded disc section card
+        painter.setPen(QPen(card_border, 1.0))
+        painter.setBrush(card_bg)
+        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
+
+        # Subtle monochrome edge pill when the currently playing track is on this disc
+        if is_playing_disc:
+            bar_h = min(18.0, card.height() - 12.0)
+            accent_rect = QRectF(
+                card.left() + 3.5,
+                card.center().y() - bar_h * 0.5,
+                2.5,
+                bar_h,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent_color)
+            painter.drawRoundedRect(accent_rect, 1.25, 1.25)
+
+        cy = card.center().y()
+
+        # 2. Custom vector metallic disc emblem on the left
+        disc_r = 9.0
+        disc_cx = card.left() + 21.0
+        disc_center = QPointF(disc_cx, cy)
+        disc_grad = QConicalGradient(disc_center, 35.0)
+        bright_emblem = expanded or is_playing_disc
+        if is_light:
+            hi = QColor(32, 32, 36, 235 if bright_emblem else 150)
+            mid = QColor(120, 120, 128, 200 if bright_emblem else 130)
+            lo = QColor(218, 218, 224, 220 if bright_emblem else 150)
+        else:
+            hi = QColor(250, 250, 252, 240 if bright_emblem else 145)
+            mid = QColor(145, 145, 152, 195 if bright_emblem else 120)
+            lo = QColor(50, 50, 56, 225 if bright_emblem else 150)
+        disc_grad.setColorAt(0.00, hi)
+        disc_grad.setColorAt(0.25, mid)
+        disc_grad.setColorAt(0.50, lo)
+        disc_grad.setColorAt(0.75, mid)
+        disc_grad.setColorAt(1.00, hi)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(disc_grad))
+        painter.drawEllipse(disc_center, disc_r, disc_r)
+
+        # Subtle inner vinyl/CD groove ring
+        groove_c = QColor(255, 255, 255, 55) if is_light else QColor(0, 0, 0, 75)
+        painter.setPen(QPen(groove_c, 0.9))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(disc_center, disc_r * 0.62, disc_r * 0.62)
+
+        # Center spindle hole
+        hole_bg = QColor("#e9e9ec") if is_light else QColor("#1e1e20")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(hole_bg)
+        painter.drawEllipse(disc_center, 2.7, 2.7)
+
+        # 3. Crisp antialiased vector chevron on the far right
+        chev_cx = card.right() - 14.0
+        chev_path = QPainterPath()
+        if expanded:
+            chev_path.moveTo(chev_cx - 3.6, cy - 1.6)
+            chev_path.lineTo(chev_cx, cy + 2.2)
+            chev_path.lineTo(chev_cx + 3.6, cy - 1.6)
+        else:
+            chev_path.moveTo(chev_cx - 1.6, cy - 3.6)
+            chev_path.lineTo(chev_cx + 2.2, cy)
+            chev_path.lineTo(chev_cx - 1.6, cy + 3.6)
+        painter.setPen(
+            QPen(
+                chevron_color,
+                1.6,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(chev_path)
+
+        # 4. Track count pill badge beside the chevron
+        right_limit = chev_cx - 10.0
         if song_count:
             song_word = "song" if song_count == 1 else "songs"
+            count_text = f"{song_count} {song_word}"
             count_font = QFont(option.font)
             count_font.setPointSize(max(count_font.pointSize() - 1, 8))
+            count_fm = QFontMetrics(count_font)
+            pill_w = count_fm.horizontalAdvance(count_text) + 14.0
+            pill_h = 19.0
+            pill_rect = QRectF(
+                right_limit - pill_w,
+                cy - pill_h * 0.5,
+                pill_w,
+                pill_h,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(pill_rect, pill_h * 0.5, pill_h * 0.5)
             painter.setFont(count_font)
             painter.setPen(meta_color)
-            painter.drawText(
-                rect,
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{song_count} {song_word}",
-            )
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, count_text)
+            right_limit = pill_rect.left() - 8.0
+
+        # 5. Crisp disc label
+        title_font = QFont(option.font)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        title_left = disc_cx + disc_r + 10.0
+        title_rect = QRectF(
+            title_left,
+            card.top(),
+            max(20.0, right_limit - title_left),
+            card.height(),
+        )
+        painter.setFont(title_font)
+        painter.setPen(text_color)
+        elided = QFontMetrics(title_font).elidedText(
+            label, Qt.TextElideMode.ElideRight, int(title_rect.width())
+        )
+        painter.drawText(
+            title_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
 
         painter.restore()
 
@@ -372,7 +488,7 @@ class AlbumDelegate(QStyledItemDelegate):
         if item_type == 'album':
             return QSize(0, 88)
         if item_type == 'disc':
-            return QSize(0, 34)
+            return QSize(0, 44)
         if item_type == 'song':
             return QSize(0, 38)
         return super().sizeHint(option, index)
@@ -1616,7 +1732,7 @@ class PlaylistPanel:
                         if is_disc_expanded
                         else "Double-click to expand"
                     )
-                    disc_item.setSizeHint(QSize(0, 34))
+                    disc_item.setSizeHint(QSize(0, 44))
                     self.list_widget.insertItem(row + insert_offset, disc_item)
                     insert_offset += 1
 
@@ -1713,6 +1829,26 @@ class PlaylistPanel:
             candidate == self._playing_path
             or self._normalized_media_path(candidate)
             == self._normalized_media_path(self._playing_path)
+        )
+
+    def _is_playing_disc_index(self, index):
+        if not self._playing_path:
+            return False
+        disc_num = index.data(self.DISC_ROLE)
+        album_id = index.data(self.ALBUM_REF_ROLE)
+        if not disc_num or album_id is None:
+            return False
+        playing_key = self._normalized_media_path(self._playing_path)
+        record = self._media_records.get(playing_key)
+        if not record or (record.get("disc_number", 0) or 0) != disc_num:
+            return False
+        album_item = self._find_album_header(album_id)
+        album = album_item.data(self.ALBUM_ROLE) if album_item else None
+        if not album:
+            return False
+        return any(
+            self._normalized_media_path(p) == playing_key
+            for p in album.get("songs", [])
         )
 
     def set_playing_path(self, file_path):

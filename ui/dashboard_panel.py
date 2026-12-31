@@ -1,17 +1,18 @@
 import html
 import math
 import re
+import time
 
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QScrollArea, QWidget, QSlider, QPushButton, QFileDialog,
     QLineEdit, QTextEdit, QGridLayout, QMessageBox, QStyle, QStyleOptionSlider,
-    QToolButton, QComboBox, QDateEdit, QCheckBox, QSizePolicy, QToolTip
+    QToolButton, QComboBox, QDateEdit, QCheckBox, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QSize, QPoint, QPointF, QRectF, QDate, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QPoint, QPointF, QRect, QRectF, QDate, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap, QMouseEvent,
-    QRadialGradient,
+    QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen, QPixmap,
+    QMouseEvent, QRadialGradient,
 )
 from mutagen.id3 import TCON
 from core.utils import app_logo_path, high_quality_cover_pixmap, resource_path
@@ -139,6 +140,111 @@ METADATA_GENRES = list(dict.fromkeys([
 ]))
 
 
+class ClickableCoverLabel(QLabel):
+    """Album art cover that opens Metadata Editor when clicked, with a subtle hover cue."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hovered = False
+        self._pressed = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Edit Metadata")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._hovered:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 125))
+        painter.drawRoundedRect(QRectF(self.rect()), 6.0, 6.0)
+        icon = outlined_icon("edit", "#ffffff", "#000000")
+        x = (self.width() - 18) // 2
+        y = (self.height() - 18) // 2
+        icon.paint(painter, QRect(x, y, 18, 18))
+
+
+class _FloatingTimestampLabel(QWidget):
+    """Borderless, flicker-free floating timestamp painted directly inside the window."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._text = ""
+        self._fg = QColor("#f0f0f0")
+        self._shadow = QColor(0, 0, 0, 190)
+        self._font = QFont("Consolas", 10, QFont.Weight.DemiBold)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.hide()
+
+    def set_colors(self, accent: QColor):
+        self._fg = QColor(accent)
+        if self._fg.lightness() > 140:
+            self._shadow = QColor(0, 0, 0, 210)
+        else:
+            self._shadow = QColor(255, 255, 255, 220)
+        if self.isVisible():
+            self.update()
+
+    def show_at(self, text: str, center_x: int, bottom_y: int, min_x: int, max_x: int):
+        if text != self._text:
+            self._text = text
+            fm = QFontMetrics(self._font)
+            w = fm.horizontalAdvance(text) + 8
+            h = fm.height() + 4
+            self.setFixedSize(w, h)
+        x = max(min_x, min(max_x - self.width(), center_x - self.width() // 2))
+        y = max(2, bottom_y - self.height())
+        self.move(x, y)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._text:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(self._font)
+        rect = self.rect()
+        painter.setPen(self._shadow)
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (0, 2)):
+            painter.drawText(rect.translated(dx, dy), Qt.AlignmentFlag.AlignCenter, self._text)
+        painter.setPen(self._fg)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
+
+
 class SpectrumProgressSlider(ClickableSlider):
     """Seek bar with live frequency bars, beat-reactive playhead, and draggable A-B loop handles."""
 
@@ -161,9 +267,38 @@ class SpectrumProgressSlider(ClickableSlider):
         self._dragging_seek = False
         self._hover_ratio = None
         self._swipe_anchor_ratio = None
+        self._floating_time = None
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(32)
+
+    def _ensure_floating_time(self):
+        host = self.window()
+        if host is None or host is self:
+            return None
+        if self._floating_time is None or self._floating_time.parent() is not host:
+            if self._floating_time is not None:
+                self._floating_time.deleteLater()
+            self._floating_time = _FloatingTimestampLabel(host)
+            self._floating_time.set_colors(self._accent)
+        return self._floating_time
+
+    def _show_floating_text(self, local_x: float, text: str):
+        label = self._ensure_floating_time()
+        if label is None:
+            return
+        host = label.parent()
+        top_left = self.mapTo(host, QPoint(0, 0))
+        rect = self._track_rect()
+        center_x = top_left.x() + int(round(local_x))
+        bottom_y = top_left.y() - 2
+        min_x = top_left.x() + rect.left()
+        max_x = top_left.x() + rect.right()
+        label.show_at(text, center_x, bottom_y, min_x, max_x)
+
+    def _hide_floating_text(self):
+        if self._floating_time is not None and self._floating_time.isVisible():
+            self._floating_time.hide()
 
     def set_duration(self, duration: float):
         self._duration = max(0.0, float(duration or 0.0))
@@ -214,28 +349,23 @@ class SpectrumProgressSlider(ClickableSlider):
             return "end"
         return "start" if x <= start_x else "end"
 
-    def _show_loop_tooltip(self, global_pos: QPoint, active_handle: str | None = None):
+    def _show_loop_tooltip(self, local_x: float, active_handle: str | None = None):
         if self._duration <= 0 or self._loop_start_ratio is None:
             return
         start_s = self._loop_start_ratio * self._duration
         if self._loop_end_ratio is not None and self._loop_end_ratio > self._loop_start_ratio:
             end_s = self._loop_end_ratio * self._duration
-            span = max(1, int(round(end_s - start_s)))
-            span_txt = f"{span}s" if span < 60 else f"{span // 60}m {span % 60:02d}s"
-            prefix = ""
-            if active_handle == "start":
-                prefix = f"A {self._format_secs(start_s)}  ·  "
-            elif active_handle == "end":
-                prefix = f"B {self._format_secs(end_s)}  ·  "
-            text = (
-                f"{prefix}{self._format_secs(start_s)} – "
-                f"{self._format_secs(end_s)} ({span_txt})"
-            )
+            text = f"{self._format_secs(start_s)} – {self._format_secs(end_s)}"
+            anchor_x = (
+                self._ratio_to_x(self._loop_start_ratio)
+                + self._ratio_to_x(self._loop_end_ratio)
+            ) * 0.5
         else:
-            text = f"A {self._format_secs(start_s)}"
-        QToolTip.showText(global_pos + QPoint(0, -34), text, self)
+            text = self._format_secs(start_s)
+            anchor_x = local_x
+        self._show_floating_text(anchor_x, text)
 
-    def _update_dragged_handle(self, x: float, global_pos: QPoint):
+    def _update_dragged_handle(self, x: float):
         ratio = self.ratio_at_x(x)
         min_gap = self._min_loop_ratio()
         if self._dragging_handle == "start":
@@ -247,7 +377,7 @@ class SpectrumProgressSlider(ClickableSlider):
             ratio = max(ratio, min(1.0, base + min_gap))
             self._loop_end_ratio = ratio
         self.update()
-        self._show_loop_tooltip(global_pos, active_handle=self._dragging_handle)
+        self._show_loop_tooltip(x, active_handle=self._dragging_handle)
         if (
             self._loop_start_ratio is not None
             and self._loop_end_ratio is not None
@@ -278,7 +408,7 @@ class SpectrumProgressSlider(ClickableSlider):
                 self._dragging_handle = handle
                 self._hovered_handle = handle
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
-                self._update_dragged_handle(x, event.globalPosition().toPoint())
+                self._update_dragged_handle(x)
                 event.accept()
                 return
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -289,12 +419,14 @@ class SpectrumProgressSlider(ClickableSlider):
                 self._loop_end_ratio = None
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
                 self.update()
-                self._show_loop_tooltip(event.globalPosition().toPoint(), active_handle="start")
+                self._show_loop_tooltip(x, active_handle="start")
                 event.accept()
                 return
             self._dragging_seek = True
             self._hover_ratio = self.ratio_at_x(x)
             value = self._set_value_from_x(x)
+            if self._duration > 0:
+                self._show_floating_text(x, self._format_secs(self._hover_ratio * self._duration))
             self.sliderPressed.emit()
             self.sliderMoved.emit(value)
             event.accept()
@@ -304,7 +436,7 @@ class SpectrumProgressSlider(ClickableSlider):
     def mouseMoveEvent(self, event: QMouseEvent):
         x = event.position().x()
         if self._dragging_handle in ("start", "end"):
-            self._update_dragged_handle(x, event.globalPosition().toPoint())
+            self._update_dragged_handle(x)
             event.accept()
             return
         if self._dragging_handle == "swipe" and self._swipe_anchor_ratio is not None:
@@ -321,7 +453,7 @@ class SpectrumProgressSlider(ClickableSlider):
             else:
                 self._loop_end_ratio = None
             self.update()
-            self._show_loop_tooltip(event.globalPosition().toPoint())
+            self._show_loop_tooltip(x)
             event.accept()
             return
         if self._dragging_seek:
@@ -329,11 +461,7 @@ class SpectrumProgressSlider(ClickableSlider):
             value = self._set_value_from_x(x)
             self.sliderMoved.emit(value)
             if self._duration > 0:
-                QToolTip.showText(
-                    event.globalPosition().toPoint() + QPoint(0, -34),
-                    self._format_secs(self._hover_ratio * self._duration),
-                    self,
-                )
+                self._show_floating_text(x, self._format_secs(self._hover_ratio * self._duration))
             self.update()
             event.accept()
             return
@@ -356,13 +484,11 @@ class SpectrumProgressSlider(ClickableSlider):
             self.update()
 
         if hovered is not None:
-            self._show_loop_tooltip(event.globalPosition().toPoint(), active_handle=hovered)
+            self._show_loop_tooltip(x, active_handle=hovered)
         elif new_hover_ratio is not None and self._duration > 0:
-            QToolTip.showText(
-                event.globalPosition().toPoint() + QPoint(0, -34),
-                self._format_secs(new_hover_ratio * self._duration),
-                self,
-            )
+            self._show_floating_text(x, self._format_secs(new_hover_ratio * self._duration))
+        else:
+            self._hide_floating_text()
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent):
@@ -370,7 +496,7 @@ class SpectrumProgressSlider(ClickableSlider):
             mode = self._dragging_handle
             self._dragging_handle = None
             self._swipe_anchor_ratio = None
-            QToolTip.hideText()
+            self._hide_floating_text()
             if (
                 self._loop_start_ratio is not None
                 and self._loop_end_ratio is not None
@@ -393,7 +519,7 @@ class SpectrumProgressSlider(ClickableSlider):
             return
         if event.button() == Qt.MouseButton.LeftButton and self._dragging_seek:
             self._dragging_seek = False
-            QToolTip.hideText()
+            self._hide_floating_text()
             self.sliderReleased.emit()
             self.update()
             event.accept()
@@ -405,6 +531,7 @@ class SpectrumProgressSlider(ClickableSlider):
             x = event.position().x()
             if self._hit_test_handle(x) is None:
                 self._dragging_seek = False
+                self._hide_floating_text()
                 self.loopToggleRequested.emit(self.ratio_at_x(x))
                 event.accept()
                 return
@@ -419,8 +546,9 @@ class SpectrumProgressSlider(ClickableSlider):
         if self._hover_ratio is not None and not self._dragging_seek:
             self._hover_ratio = None
             changed = True
+        if not self._dragging_seek and self._dragging_handle is None:
+            self._hide_floating_text()
         if changed:
-            QToolTip.hideText()
             self.update()
         super().leaveEvent(event)
 
@@ -454,6 +582,8 @@ class SpectrumProgressSlider(ClickableSlider):
     def set_colors(self, accent, muted):
         self._accent = QColor(accent)
         self._muted = QColor(muted)
+        if self._floating_time is not None:
+            self._floating_time.set_colors(self._accent)
         self.update()
 
     def clear_spectrum(self):
@@ -614,35 +744,8 @@ class SpectrumProgressSlider(ClickableSlider):
             else None
         )
 
-        # 1. Subtle studio A-B loop region backdrop & rails
-        if has_loop_range:
-            band_grad = QLinearGradient(0.0, top_y, 0.0, bottom_y)
-            top_c = QColor(self._accent)
-            top_c.setAlpha(12)
-            bot_c = QColor(self._accent)
-            bot_c.setAlpha(30)
-            band_grad.setColorAt(0.0, top_c)
-            band_grad.setColorAt(1.0, bot_c)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(band_grad))
-            painter.drawRoundedRect(
-                QRectF(
-                    loop_start_x,
-                    top_y,
-                    max(2.0, loop_end_x - loop_start_x),
-                    avail_h,
-                ),
-                4.0,
-                4.0,
-            )
-            rail_color = QColor(self._accent)
-            rail_color.setAlpha(120)
-            painter.setPen(QPen(rail_color, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-            painter.drawLine(QPointF(loop_start_x, top_y), QPointF(loop_end_x, top_y))
-            painter.drawLine(QPointF(loop_start_x, bottom_y), QPointF(loop_end_x, bottom_y))
-
-        # 2. Bold rounded capsule pills — progress shown purely via bold played waves vs muted unplayed waves
-        bar_count = max(48, min(88, int(rect.width() // 9.5)))
+        # 1. Bold rounded capsule pills — density scales smoothly even when sidebar is hidden
+        bar_count = max(48, min(160, int(rect.width() // 10.0)))
         if bar_count % 2 == 1:
             bar_count += 1
         samples = self._sample_waveform(bar_count)
@@ -736,6 +839,102 @@ class SpectrumProgressSlider(ClickableSlider):
                 )
 
 
+class _RecordingEditButton(QToolButton):
+    """Top-right edit icon that transforms into a live red heartbeat pulse while recording."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._recording = False
+        self._pulse_t0 = 0.0
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(33)
+        self._pulse_timer.timeout.connect(self.update)
+
+    def set_recording(self, active: bool):
+        active = bool(active)
+        if active == self._recording:
+            return
+        self._recording = active
+        if active:
+            self._pulse_t0 = time.monotonic()
+            self._pulse_timer.start()
+        else:
+            self._pulse_timer.stop()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._recording:
+            super().paintEvent(event)
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        center = QPointF(cx, cy)
+
+        # Realistic double-beat cardiac pulse ("lub-dub ... rest", 1.25s period)
+        phase = ((time.monotonic() - self._pulse_t0) % 1.25) / 1.25
+        lub = math.exp(-((phase - 0.12) / 0.065) ** 2)
+        dub = 0.72 * math.exp(-((phase - 0.30) / 0.065) ** 2)
+        beat = min(1.0, lub + dub)
+
+        # Expanding subtle crimson pulse ring
+        if phase < 0.72:
+            ring_p = phase / 0.72
+            ring_r = 7.5 + ring_p * 8.5
+            ring_alpha = int(155 * (1.0 - ring_p) * (1.0 - ring_p))
+            if ring_alpha > 4:
+                painter.setPen(QPen(QColor(240, 56, 56, ring_alpha), 1.6))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(center, ring_r, ring_r)
+
+        # Warm breathing crimson halo behind the dot
+        glow_r = 10.0 + beat * 5.5
+        glow = QRadialGradient(center, glow_r)
+        glow.setColorAt(0.0, QColor(245, 50, 50, int(110 + beat * 95)))
+        glow.setColorAt(0.6, QColor(230, 38, 38, int(35 + beat * 55)))
+        glow.setColorAt(1.0, QColor(230, 38, 38, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(glow))
+        painter.drawEllipse(center, glow_r, glow_r)
+
+        # Core pulsing red recording dot with crisp rim contrast
+        dot_r = 6.6 + beat * 2.0
+        painter.setPen(QPen(QColor(0, 0, 0, 130), 1.2))
+        dot_grad = QRadialGradient(QPointF(cx - dot_r * 0.28, cy - dot_r * 0.28), dot_r * 1.4)
+        dot_grad.setColorAt(0.0, QColor("#ff6b6b"))
+        dot_grad.setColorAt(0.55, QColor("#e53935"))
+        dot_grad.setColorAt(1.0, QColor("#b71c1c"))
+        painter.setBrush(QBrush(dot_grad))
+        painter.drawEllipse(center, dot_r, dot_r)
+
+
+class _ContentStack(QStackedWidget):
+    """Stacked content area with a persistent top-right View Lyrics button on secondary pages."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._overlay_button = None
+
+    def set_overlay_button(self, button):
+        self._overlay_button = button
+        button.setParent(self)
+        self._position_overlay_button()
+
+    def _position_overlay_button(self):
+        if self._overlay_button is not None:
+            self._overlay_button.move(
+                max(8, self.width() - self._overlay_button.width() - 14),
+                12,
+            )
+            self._overlay_button.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_overlay_button()
+
+
 class DashboardPanel:
     def __init__(self, parent):
         self.parent = parent
@@ -747,14 +946,34 @@ class DashboardPanel:
         self.status_text = ""
         self._template_active = False
         self._detached_to_player_bar = False
+        self._recording_active = False
         
         self._setup()
         self.video_templates_page = VideoTemplatesPage(parent)
 
+    def _sync_edit_button_icons(self):
+        if self._recording_active:
+            for btn in (self.timing_edit_button, self.stage_edit_button):
+                btn.set_recording(True)
+                btn.setToolTip("Stop recording")
+                btn.setAccessibleName("Stop recording")
+        else:
+            icon = outlined_icon("edit", "#ffffff", "#000000")
+            for btn in (self.timing_edit_button, self.stage_edit_button):
+                btn.set_recording(False)
+                btn.setIcon(icon)
+                btn.setIconSize(QSize(26, 26))
+                btn.setToolTip("Lyrics & template options")
+                btn.setAccessibleName("Lyrics and template options")
+
+    def set_recording_state(self, active: bool):
+        self._recording_active = bool(active)
+        self._sync_edit_button_icons()
+        if self._recording_active:
+            self.timing_edit_button.setVisible(True)
+
     def apply_theme(self, theme):
-        icon = outlined_icon("edit", "#ffffff", "#000000")
-        self.timing_edit_button.setIcon(icon)
-        self.stage_edit_button.setIcon(icon)
+        self._sync_edit_button_icons()
         self.progress_slider.set_colors(
             theme["accent"],
             theme["text_secondary"],
@@ -774,9 +993,13 @@ class DashboardPanel:
         si_layout.setContentsMargins(20, 10, 20, 10)
         si_layout.setSpacing(15)
         
-        self.cover_label = QLabel()
+        self.cover_label = ClickableCoverLabel()
         self.cover_label.setFixedSize(56, 56)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if hasattr(self.parent, "toggle_metadata_panel"):
+            self.cover_label.clicked.connect(self.parent.toggle_metadata_panel)
+        elif hasattr(self.parent, "show_metadata_panel"):
+            self.cover_label.clicked.connect(self.parent.show_metadata_panel)
         self.cover_label.setPixmap(
             high_quality_cover_pixmap(
                 resource_path("assets/icons/song.png"),
@@ -806,8 +1029,8 @@ class DashboardPanel:
         
         layout.addWidget(self.song_info)
         
-        # Stacked content (Lyrics / Metadata)
-        self.stack = QStackedWidget()
+        # Stacked content (Lyrics / Video / Metadata / About / Equalizer / Templates)
+        self.stack = _ContentStack()
         
         # Page 0: Lyrics
         self.lyrics_page = ResponsiveLyricsPage(self._update_automatic_lyric_font_size)
@@ -820,6 +1043,23 @@ class DashboardPanel:
         self.metadata_page.setObjectName("metadataPage")
         self._setup_metadata_page()
         self.stack.addWidget(self.metadata_page)
+
+        # Persistent top-right "View Lyrics" button shown on every page replacing Lyrics
+        self.view_lyrics_btn = QToolButton(self.stack)
+        self.view_lyrics_btn.setObjectName("pageReturnLyricsBtn")
+        self.view_lyrics_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.view_lyrics_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_lyrics_btn.setFixedSize(34, 34)
+        self.view_lyrics_btn.setIconSize(QSize(18, 18))
+        self.view_lyrics_btn.setToolTip("View Lyrics")
+        if hasattr(self.parent, "header") and hasattr(self.parent.header, "icon"):
+            self.view_lyrics_btn.setIcon(self.parent.header.icon("view.png", size=18))
+        if hasattr(self.parent, "show_lyrics_view"):
+            self.view_lyrics_btn.clicked.connect(self.parent.show_lyrics_view)
+        self.view_lyrics_btn.hide()
+        self.stack.set_overlay_button(self.view_lyrics_btn)
+        self.stack.currentChanged.connect(self._sync_return_lyrics_button)
         
         layout.addWidget(self.stack, 1)
         
@@ -875,6 +1115,16 @@ class DashboardPanel:
         
         layout.addWidget(self.progress_frame)
     
+    def _sync_return_lyrics_button(self, _index=None):
+        current = self.stack.currentWidget()
+        video_widget = getattr(self.parent, "video_widget", None)
+        is_primary = current is None or current is self.lyrics_page or (
+            video_widget is not None and current is video_widget
+        )
+        self.view_lyrics_btn.setVisible(not is_primary)
+        if not is_primary:
+            self.stack._position_overlay_button()
+
     def _setup_lyrics_page(self):
         layout = QVBoxLayout(self.lyrics_page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -943,7 +1193,7 @@ class DashboardPanel:
         current_row.addSpacing(34)
         current_row.addWidget(self.current_lyric, 1)
 
-        self.timing_edit_button = QToolButton()
+        self.timing_edit_button = _RecordingEditButton()
         self.timing_edit_button.setObjectName("lyricsResyncButton")
         self.timing_edit_button.setIcon(
             outlined_icon("edit", "#ffffff", "#000000")
@@ -953,9 +1203,10 @@ class DashboardPanel:
         self.timing_edit_button.setAccessibleName("Lyrics and template options")
         self.timing_edit_button.setFixedSize(34, 34)
         self.timing_edit_button.clicked.connect(
-            lambda: self.parent.show_lyrics_options_menu(self.timing_edit_button)
+            lambda: self.parent.on_lyrics_edit_button_clicked(self.timing_edit_button)
         )
-        self.timing_edit_button.setVisible(False)
+        self.timing_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.timing_edit_button.setVisible(True)
         self.timing_edit_slot = QWidget()
         self.timing_edit_slot.setFixedSize(34, 34)
         edit_slot_layout = QHBoxLayout(self.timing_edit_slot)
@@ -991,7 +1242,7 @@ class DashboardPanel:
         # The template stage replaces the plain lyrics view once a template
         # is chosen.
         self.template_stage = TemplateStage(self.parent)
-        self.stage_edit_button = QToolButton()
+        self.stage_edit_button = _RecordingEditButton()
         self.stage_edit_button.setObjectName("lyricsResyncButton")
         self.stage_edit_button.setIcon(
             outlined_icon("edit", "#ffffff", "#000000")
@@ -1002,7 +1253,7 @@ class DashboardPanel:
         self.stage_edit_button.setFixedSize(34, 34)
         self.stage_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stage_edit_button.clicked.connect(
-            lambda: self.parent.show_lyrics_options_menu(self.stage_edit_button)
+            lambda: self.parent.on_lyrics_edit_button_clicked(self.stage_edit_button)
         )
         self.template_stage.attach_edit_button(self.stage_edit_button)
         self.template_stage.hide()
@@ -1179,7 +1430,7 @@ class DashboardPanel:
             self._apply_lyric_font_size(size)
 
     def set_timing_edit_available(self, available):
-        self.timing_edit_button.setVisible(bool(available))
+        self.timing_edit_button.setVisible(True)
 
     def get_lyric_font_size(self):
         return self._current_animator._base_size

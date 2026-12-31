@@ -69,6 +69,7 @@ class EqualizerPanel:
 
         self.reset_btn = QPushButton("Reset")
         controls.addWidget(self.reset_btn)
+        controls.addSpacing(34)
 
         layout.addLayout(controls)
 

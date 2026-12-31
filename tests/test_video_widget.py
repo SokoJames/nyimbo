@@ -336,18 +336,15 @@ class VideoBehaviorTests(unittest.TestCase):
         try:
             window._sync_media_mode_ui(True)
             self.assertTrue(window.dashboard.cover_label.isHidden())
-            self.assertTrue(window.header.view_lyrics_btn.isHidden())
-            self.assertTrue(window.header.view_info_btn.isHidden())
-            self.assertTrue(window.header.equalizer_btn.isHidden())
-            self.assertTrue(window.header.record_btn.isHidden())
-            self.assertFalse(window.header.youtube_btn.isHidden())
+            self.assertFalse(hasattr(window.header, "view_lyrics_btn"))
+            self.assertFalse(hasattr(window.header, "view_info_btn"))
+            self.assertFalse(hasattr(window.header, "equalizer_btn"))
+            self.assertFalse(hasattr(window.header, "record_btn"))
+            self.assertFalse(hasattr(window.header, "youtube_btn"))
+            self.assertIsNotNone(window.connected_accounts_menu)
 
             window._sync_media_mode_ui(False)
             self.assertFalse(window.dashboard.cover_label.isHidden())
-            self.assertFalse(window.header.view_lyrics_btn.isHidden())
-            self.assertFalse(window.header.view_info_btn.isHidden())
-            self.assertFalse(window.header.equalizer_btn.isHidden())
-            self.assertFalse(window.header.record_btn.isHidden())
         finally:
             window.close()
 

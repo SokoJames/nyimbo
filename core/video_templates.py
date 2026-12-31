@@ -7,7 +7,8 @@ from PyQt6.QtWidgets import (
 
 from config.themes import get_theme
 from ui.video_templates import (
-    DEFAULT_TEMPLATE_ID, VIDEO_TEMPLATES, W, H, draw_reactive_overlay, render_frame,
+    DEFAULT_TEMPLATE_ID, VIDEO_TEMPLATES, W, H, draw_reactive_overlay,
+    render_frame, render_frame_bgra, render_frame_image,
 )
 
 
@@ -62,7 +63,7 @@ class VideoTemplatesPage(QWidget):
         self._cards = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
+        root.setContentsMargins(20, 48, 20, 16)
         root.setSpacing(12)
 
         grid = QGridLayout()
@@ -136,14 +137,12 @@ class VideoTemplatesPage(QWidget):
         self._shown = shown
 
         for card in self._cards:
-            frame = render_frame(
+            card.image = render_frame_image(
                 card.template_id, title=title, artist=artist,
                 current=current, previous=previous, following=following,
                 cover_data=window.current_cover_data,
                 width=width, height=height,
             )
-            card.image = QImage(frame.data, width, height, width * 3,
-                                QImage.Format.Format_BGR888).copy()
             card.update()
 
     def select_template(self, template_id):
@@ -278,14 +277,13 @@ class TemplateStage(QWidget):
         title = dashboard.title_label.text()
         artist = dashboard.artist_label.text()
         dpr = self.devicePixelRatioF()
-        # Render at the stage's actual aspect ratio (capped at 1280px on the
-        # longest side) so collapsing or widening the sidebar never stretches
-        # the artwork or lyrics.
+        # Render at native physical pixel resolution (capped only at 2560px for
+        # 4K safety) so collapsing the sidebar or maximizing stays razor-sharp.
         widget_w = max(1, self.width())
         widget_h = max(1, self.height())
         raw_w = round(widget_w * dpr)
         raw_h = round(widget_h * dpr)
-        scale_down = min(1.0, 1280.0 / max(1, raw_w, raw_h))
+        scale_down = min(1.0, 2560.0 / max(1, raw_w, raw_h))
         width = max(320, round(raw_w * scale_down))
         height = max(180, round(raw_h * scale_down))
         pos_bucket = int(window._get_lyrics_sync_position() * 2) if self.template_id else 0
@@ -297,7 +295,7 @@ class TemplateStage(QWidget):
             return
         self._shown = shown
         live_overlay = self.template_id in ("bars", "pulse")
-        frame = render_frame(
+        self._image = render_frame_image(
             self.template_id,
             title=title,
             artist=artist,
@@ -311,8 +309,6 @@ class TemplateStage(QWidget):
             show_logo=False,
             include_reactive=not live_overlay,
         )
-        self._image = QImage(frame.data, width, height, width * 3,
-                             QImage.Format.Format_BGR888).copy()
         self.update()
 
     def paintEvent(self, event):

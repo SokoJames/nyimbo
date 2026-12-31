@@ -215,7 +215,7 @@ class MainWindow(QMainWindow):
             channel_title = self.settings.value(
                 "youtube/channel_title", "", type=str
             )
-            self.header.youtube_btn.setToolTip(
+            self._update_youtube_account_tooltip(
                 f"YouTube channel connected: {channel_title}"
                 if channel_title
                 else "YouTube channel connected"
@@ -390,6 +390,12 @@ class MainWindow(QMainWindow):
         about_action = QAction(self.header.icon("about.png"), "About", help_menu)
         about_action.triggered.connect(self.show_about_page)
         help_menu.addAction(about_action)
+
+        self.connected_accounts_menu = menubar.addMenu("Connected Accounts")
+        self.youtube_account_menu = self.connected_accounts_menu.addMenu(
+            self.header.icon("YouTube.png"), "YouTube"
+        )
+        self.youtube_account_menu.aboutToShow.connect(self._populate_youtube_menu)
     
     def setup_statusbar(self):
         self.statusbar = QStatusBar()
@@ -683,6 +689,8 @@ class MainWindow(QMainWindow):
                 is_playing = bool(self._pending_audio_autoplay)
             else:
                 is_playing = bool(self._audio_loaded and self.audio.is_playing)
+        if hasattr(self, "header") and hasattr(self.header, "set_playing_state"):
+            self.header.set_playing_state(bool(is_playing))
         self._taskbar_toolbar.set_playing(bool(is_playing))
 
     def nativeEvent(self, eventType, message):
@@ -836,7 +844,6 @@ class MainWindow(QMainWindow):
 
         if self._is_video_mode:
             self.content_stack.setCurrentIndex(1)
-            self.header.view_lyrics_btn.setText("Lyrics")
         self._main_hidden_for_video_popout = False
         if show_main:
             self.showNormal()
@@ -859,7 +866,6 @@ class MainWindow(QMainWindow):
 
         if self._is_video_mode:
             self.content_stack.setCurrentIndex(1)
-            self.header.view_lyrics_btn.setText("Lyrics")
         self._main_hidden_for_video_popout = False
         self.showNormal()
         self.raise_()
@@ -896,7 +902,8 @@ class MainWindow(QMainWindow):
             #centralWidget {{ background-color: {bg}; }}
             #headerToolbar {{ background-color: {header_bg}; border-bottom: 1px solid {subtle_border}; padding: 3px 8px; spacing: 6px; }}
             #playerBar {{ background-color: {header_bg}; border-top: 1px solid {subtle_border}; }}
-            #playerProgressSlot, #playerCenterColumn, #playerControlsRow, #playerTrackInfo, #playerTransport, #playerRightControls {{ background: transparent; border: none; }}
+            #playerProgressSlot, #playerCenterColumn, #playerControlsRow, #playerTrackInfo, #playerTransport, #playerTransportButtons, #playerRightControls, #playerVolumeControl, #playerVolumeWrap {{ background: transparent; border: none; }}
+            #playerVolumePct {{ color: {text_secondary}; background: transparent; }}
             #playerTitleLabel {{ color: {text}; background: transparent; }}
             #playerArtistLabel {{ color: {text_secondary}; background: transparent; }}
             #playerDivider {{ background-color: {subtle_border}; border: none; }}
@@ -905,15 +912,18 @@ class MainWindow(QMainWindow):
             QToolButton#playerIconBtn {{ color: {text_secondary}; background: transparent; border: none; border-radius: 4px; padding: 0px; outline: none; }}
             QToolButton#playerIconBtn:hover {{ background-color: {hover}; color: {text}; }}
             QToolButton#playerIconBtn:pressed {{ background-color: {hover}; color: {text}; }}
-            QToolButton#playerPlayBtn {{ color: {text}; background: transparent; border: none; border-radius: 4px; padding: 0px; outline: none; }}
-            QToolButton#playerPlayBtn:hover {{ background-color: {hover}; color: {text}; }}
-            QToolButton#playerPlayBtn:pressed {{ background-color: {hover}; color: {text}; }}
-            QToolTip {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 5px; padding: 4px 8px; font-size: 11px; }}
+            QToolButton#playerPlayBtn {{ color: {text}; background: transparent; border: none; padding: 0px; outline: none; }}
+            QToolButton#playerPlayBtn:hover {{ background: transparent; color: {text}; }}
+            QToolButton#playerPlayBtn:pressed {{ background: transparent; color: {text}; }}
+            QToolTip {{ background-color: {surface}; color: {text}; border: 1px solid {border}; border-radius: 5px; padding: 4px 8px; font-family: "Consolas", "Courier New", monospace; font-size: 11px; }}
             QSlider#playerVolumeSlider::groove:horizontal {{ height: 3px; background: {border}; border-radius: 1px; }}
             QSlider#playerVolumeSlider::handle:horizontal {{ background: {accent}; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }}
             QSlider#playerVolumeSlider::sub-page:horizontal {{ background: {accent}; border-radius: 1px; }}
             QToolButton#lyricsResyncButton {{ color: {text_secondary}; background: transparent; padding: 0px; font-size: 18px; }}
             QToolButton#lyricsResyncButton:hover {{ background-color: transparent; color: {text}; }}
+            QToolButton#pageReturnLyricsBtn {{ color: {text_secondary}; background: transparent; border: none; border-radius: 6px; padding: 0px; outline: none; }}
+            QToolButton#pageReturnLyricsBtn:hover {{ background-color: {hover}; color: {text}; }}
+            QToolButton#pageReturnLyricsBtn:pressed {{ background-color: {hover}; color: {text}; }}
             QToolButton::menu-indicator {{ image: none; }}
             QProgressDialog {{ background-color: {bg}; color: {text}; }}
             QProgressBar {{ background-color: {input_bg}; color: {text_secondary}; border: 1px solid {border}; border-radius: 4px; text-align: center; }}
@@ -1036,6 +1046,8 @@ class MainWindow(QMainWindow):
         
         self.playlist_panel.apply_theme(t)
         self.dashboard.apply_theme(t)
+        if hasattr(self.header, "apply_theme"):
+            self.header.apply_theme(t)
         self.dashboard.cover_label.setStyleSheet(f"background-color: {surface2}; border-radius: 6px; color: {text_secondary}; font-size: 11px;")
         
         if hasattr(self, 'theme_action'):
@@ -1450,6 +1462,12 @@ class MainWindow(QMainWindow):
     def on_playlist_changed(self):
         self._shuffle_bag = []
     
+    def toggle_metadata_panel(self):
+        if self.content_stack.currentIndex() == 2:
+            self.show_lyrics_view()
+            return
+        self.show_metadata_panel()
+
     def show_metadata_panel(self):
         if self._is_video_mode or not self._current_media_path:
             QMessageBox.warning(self, "Warning", "Please load an audio file first.")
@@ -1467,8 +1485,16 @@ class MainWindow(QMainWindow):
             return
         self.content_stack.setCurrentIndex(2)
 
-    def show_youtube_menu(self):
-        menu = QMenu(self)
+    def _update_youtube_account_tooltip(self, text: str):
+        yt_btn = getattr(self.header, "youtube_btn", None)
+        if yt_btn is not None:
+            yt_btn.setToolTip(text)
+
+    def _populate_youtube_menu(self, menu=None):
+        target_menu = menu if menu is not None else getattr(self, "youtube_account_menu", None)
+        if target_menu is None:
+            return
+        target_menu.clear()
         connected = os.path.isfile(self._youtube_token_path)
         channel_title = (
             self.settings.value("youtube/channel_title", "", type=str)
@@ -1476,32 +1502,37 @@ class MainWindow(QMainWindow):
             else ""
         )
         if connected:
-            status_action = menu.addAction(
+            status_action = target_menu.addAction(
                 f"Connected: {channel_title}"
                 if channel_title
                 else "YouTube channel connected"
             )
             status_action.setEnabled(False)
-            menu.addSeparator()
+            target_menu.addSeparator()
         connect_label = (
             "Switch / Reconnect YouTube channel..."
             if connected else "Connect YouTube channel..."
         )
-        connect_action = menu.addAction(connect_label)
-        menu.addSeparator()
-        disconnect_action = menu.addAction("Disconnect channel")
-        disconnect_action.setEnabled(connected)
+        connect_action = target_menu.addAction(connect_label)
+        target_menu.addSeparator()
+        disconnect_action = target_menu.addAction("Disconnect channel")
         busy = self._youtube_worker is not None
         connect_action.setEnabled(not busy)
         disconnect_action.setEnabled(connected and not busy)
         connect_action.triggered.connect(self.connect_youtube_account)
         disconnect_action.triggered.connect(self.disconnect_youtube_account)
-        menu.exec(
-            self.header.youtube_btn.mapToGlobal(
-                self.header.youtube_btn.rect().topLeft()
+
+    def show_youtube_menu(self):
+        menu = QMenu(self)
+        MainWindow._populate_youtube_menu(self, menu)
+        yt_btn = getattr(self.header, "youtube_btn", None)
+        if yt_btn is not None:
+            menu.exec(
+                yt_btn.mapToGlobal(yt_btn.rect().topLeft())
+                - QPoint(0, menu.sizeHint().height())
             )
-            - QPoint(0, menu.sizeHint().height())
-        )
+        else:
+            menu.exec(self.mapToGlobal(QPoint(16, self.menuBar().height())))
 
     def _resolve_youtube_auth(self):
         client_config = get_youtube_oauth_client_config()
@@ -1638,11 +1669,11 @@ class MainWindow(QMainWindow):
                 channel_title = result.split("Connected YouTube channel: ", 1)[1].strip()
             if channel_title:
                 self.settings.setValue("youtube/channel_title", channel_title)
-                self.header.youtube_btn.setToolTip(
+                self._update_youtube_account_tooltip(
                     f"YouTube channel connected: {channel_title}"
                 )
             else:
-                self.header.youtube_btn.setToolTip(
+                self._update_youtube_account_tooltip(
                     "YouTube channel connected"
                 )
             self.statusBar().showMessage(result, 10000)
@@ -1670,7 +1701,7 @@ class MainWindow(QMainWindow):
         self._close_youtube_progress()
         self._cleanup_youtube_temp_video()
         if action == "connect":
-            self.header.youtube_btn.setToolTip(
+            self._update_youtube_account_tooltip(
                 "Connect to YouTube or upload a video"
             )
         self.statusBar().showMessage(f"YouTube operation failed: {error}", 15000)
@@ -1702,12 +1733,15 @@ class MainWindow(QMainWindow):
                 )
                 return
         self.settings.remove("youtube/channel_title")
-        self.header.youtube_btn.setToolTip(
+        self._update_youtube_account_tooltip(
             "Connect to YouTube or upload a video"
         )
         self.statusBar().showMessage("YouTube channel disconnected.", 10000)
 
     def show_equalizer_panel(self):
+        if self.content_stack.currentIndex() == 4:
+            self.show_lyrics_view()
+            return
         self.content_stack.setCurrentIndex(4)
 
     def show_video_templates(self):
@@ -1716,15 +1750,60 @@ class MainWindow(QMainWindow):
         page.refresh()
         self.content_stack.setCurrentWidget(page)
 
+    def on_lyrics_edit_button_clicked(self, anchor):
+        if getattr(self.video_recorder, "is_recording", False):
+            self.toggle_recording()
+            return
+        self.show_lyrics_options_menu(anchor)
+
     def show_lyrics_options_menu(self, anchor):
         menu = QMenu(self)
         sync_action = menu.addAction("Sync lyrics...")
         template_action = menu.addAction("Change template...")
+        menu.addSeparator()
+        eq_action = menu.addAction(
+            self.header.icon("view-media-equalizer.png", size=16),
+            "Equalizer",
+        )
+        record_action = menu.addAction(
+            self.header.icon("record.png", size=16),
+            "Record lyrics video",
+        )
+
         sync_action.triggered.connect(
             lambda: self.upload_and_sync_lyrics()
         )
         template_action.triggered.connect(self.choose_dashboard_template)
+        eq_action.triggered.connect(self.show_equalizer_panel)
+        record_action.triggered.connect(self.toggle_recording)
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def toggle_recording(self):
+        if self.video_recorder.recording:
+            recording_stopped = self.video_recorder.stop_recording()
+            self._update_playback_timer_rate()
+            self._reset_record_button()
+            if not recording_stopped:
+                QMessageBox.critical(
+                    self,
+                    "Recording failed",
+                    "The recording could not be finalized:\n"
+                    f"{self.video_recorder.last_error}",
+                )
+                return
+
+            song_title = self.dashboard.title_label.text()
+            self._prompt_after_recording(song_title, automatic=False)
+        else:
+            if not self.audio.file_path:
+                QMessageBox.warning(
+                    self,
+                    "No track loaded",
+                    "Please load an audio file before recording a lyrics video.",
+                )
+                return
+            template_id = self._dashboard_template_id or DEFAULT_TEMPLATE_ID
+            self.start_video_recording(template_id)
 
     def choose_dashboard_template(self):
         page = self.dashboard.video_templates_page
@@ -1754,14 +1833,14 @@ class MainWindow(QMainWindow):
                 "", "", "", position_seconds=0.0
             )
             self._update_playback_timer_rate()
-            self.header.record_btn.setIcon(
-                self.header.icon("recording.png")
-            )
-            self.header.record_btn.setText("Stop")
-            self.header.record_btn.setStyleSheet(
-                "QToolButton { color: #a0a0a0; }"
-            )
-            self.header.record_btn.setToolTip("Stop recording")
+            if hasattr(self, "dashboard") and hasattr(self.dashboard, "set_recording_state"):
+                self.dashboard.set_recording_state(True)
+            rec_btn = getattr(self.header, "record_btn", None)
+            if rec_btn is not None:
+                rec_btn.setIcon(self.header.icon("record.png"))
+                rec_btn.setText("Stop")
+                rec_btn.setStyleSheet("QToolButton { color: #a0a0a0; }")
+                rec_btn.setToolTip("Stop recording")
             self.show_lyrics_view()
             return
 
@@ -3059,7 +3138,6 @@ class MainWindow(QMainWindow):
             display_name = os.path.basename(self.video_engine.video_path)
         self._sync_media_mode_ui(self._is_video_mode)
         self.content_stack.setCurrentIndex(1 if self._is_video_mode else 0)
-        self.header.view_lyrics_btn.setText("Lyrics")
         self.playlist_panel.set_playing_path(file_path)
 
         # Get artist/title for lyrics
@@ -3231,7 +3309,6 @@ class MainWindow(QMainWindow):
         """Start both audio and video with proper synchronization."""
         if self._is_video_mode:
             self.content_stack.setCurrentIndex(1)
-            self.header.view_lyrics_btn.setText("Lyrics")
             self.video_widget.show()
             self.video_engine.play()
 
@@ -3855,7 +3932,7 @@ class MainWindow(QMainWindow):
             return
         if not self._audio_loaded:
             return
-        envelope = self.audio.get_waveform_envelope(bins=96)
+        envelope = self.audio.get_waveform_envelope(bins=144)
         if envelope:
             self.dashboard.progress_slider.set_waveform(envelope)
         prog = getattr(self.audio, "_progressive", None)
@@ -3942,6 +4019,9 @@ class MainWindow(QMainWindow):
             self.dashboard.progress_slider.set_spectrum(current_levels)
             self.dashboard.progress_slider.set_beat_level(current_beat)
             self.dashboard.template_stage.set_audio_levels(current_levels, current_beat)
+            header = getattr(self, "header", None)
+            if header is not None and hasattr(header, "set_play_beat_level"):
+                header.set_play_beat_level(current_beat)
 
         if self._is_video_mode:
             self._on_video_position_changed(pos)
@@ -4118,12 +4198,14 @@ class MainWindow(QMainWindow):
         return output_path
 
     def _reset_record_button(self):
-        self.header.record_btn.setIcon(
-            self.header.icon("record.png")
-        )
-        self.header.record_btn.setText("Record")
-        self.header.record_btn.setStyleSheet("")
-        self.header.record_btn.setToolTip("Record lyrics video")
+        if hasattr(self, "dashboard") and hasattr(self.dashboard, "set_recording_state"):
+            self.dashboard.set_recording_state(False)
+        rec_btn = getattr(self.header, "record_btn", None)
+        if rec_btn is not None:
+            rec_btn.setIcon(self.header.icon("record.png"))
+            rec_btn.setText("Record")
+            rec_btn.setStyleSheet("")
+            rec_btn.setToolTip("Record lyrics video")
 
     def _prompt_after_recording(self, song_title, automatic=False):
         self._reset_record_button()
@@ -4228,13 +4310,23 @@ class MainWindow(QMainWindow):
         if not os.path.splitext(output_path)[1]:
             output_path += ".mp4"
 
-        self.header.record_btn.setIcon(
-            self.header.icon("record.png")
-        )
-        self.header.record_btn.setText("Record")
-        self.header.record_btn.setStyleSheet("")
-        self.header.record_btn.setToolTip("Record lyrics video")
-        self.header.record_btn.setEnabled(False)
+        self._reset_record_button()
+
+        # OBS-style instant save when audio was already muxed live during recording
+        if getattr(self.video_recorder, "_audio_muxed_live", False):
+            self._video_export_title = song_title
+            self._video_export_automatic = automatic
+            try:
+                final_path = self.video_recorder.save_recording(output_path)
+            except Exception as error:
+                self._on_video_export_completed(False, str(error))
+                return False
+            self._on_video_export_completed(True, final_path)
+            return True
+
+        rec_btn = getattr(self.header, "record_btn", None)
+        if rec_btn is not None:
+            rec_btn.setEnabled(False)
 
         self._video_export_title = song_title
         self._video_export_automatic = automatic
@@ -4462,7 +4554,9 @@ class MainWindow(QMainWindow):
             worker.wait()
             worker.deleteLater()
         self.video_recorder.cleanup()
-        self.header.record_btn.setEnabled(True)
+        rec_btn = getattr(self.header, "record_btn", None)
+        if rec_btn is not None:
+            rec_btn.setEnabled(True)
 
         if succeeded:
             if pending_upload is not None:
@@ -4479,8 +4573,7 @@ class MainWindow(QMainWindow):
                 return
 
             status = (
-                f'Export complete for "{song_title}": '
-                f"{result}"
+                f'Saved "{song_title}" to {result}'
             )
             self._show_status_message(status, 15000)
             self.playlist_panel.add_item(result)

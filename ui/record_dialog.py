@@ -145,7 +145,9 @@ class RecordDialog(QDialog):
                 parent=self.parent,
             )
             self.parent._video_export_worker = self._export_worker
-            self.parent.header.record_btn.setEnabled(False)
+            rec_btn = getattr(self.parent.header, "record_btn", None)
+        if rec_btn is not None:
+            rec_btn.setEnabled(False)
             self._export_worker.export_completed.connect(
                 self._on_export_completed
             )
@@ -162,7 +164,9 @@ class RecordDialog(QDialog):
             self.parent._video_export_worker = None
 
         self.recorder.cleanup()
-        self.parent.header.record_btn.setEnabled(True)
+        rec_btn = getattr(self.parent.header, "record_btn", None)
+        if rec_btn is not None:
+            rec_btn.setEnabled(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if succeeded else 0)
         self.export_btn.setEnabled(True)

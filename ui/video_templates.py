@@ -45,23 +45,24 @@ def _fill(image, w, h):
 def _cover(data):
     image = QImage.fromData(data) if data else QImage()
     if image.isNull():
-        image = _canvas(800, 800)
+        image = _canvas(1200, 1200)
         p = QPainter(image)
-        gradient = QLinearGradient(0, 0, 800, 800)
+        gradient = QLinearGradient(0, 0, 1200, 1200)
         gradient.setColorAt(0, QColor("#6a6a72"))
         gradient.setColorAt(1, QColor("#222226"))
         p.fillRect(image.rect(), gradient)
         p.end()
-    return _fill(image, 800, 800)
+    return _fill(image, 1200, 1200)
 
 
 @lru_cache(maxsize=4)
 def _blurred(data):
-    small = _fill(_cover(data), 240, 135).convertToFormat(QImage.Format.Format_RGB32)
+    bw, bh = 320, 180
+    small = _fill(_cover(data), bw, bh).convertToFormat(QImage.Format.Format_RGB32)
     ptr = small.bits()
     ptr.setsize(small.sizeInBytes())
-    pixels = np.frombuffer(ptr, np.uint8).reshape(135, 240, 4).astype(np.float32)
-    radius = 9
+    pixels = np.frombuffer(ptr, np.uint8).reshape(bh, bw, 4).astype(np.float32)
+    radius = 12
     kernel = np.ones(2 * radius + 1) / (2 * radius + 1)
     for _ in range(3):
         for axis in (0, 1):
@@ -69,14 +70,17 @@ def _blurred(data):
             pixels = np.apply_along_axis(
                 np.convolve, axis, np.pad(pixels, pad, mode="edge"), kernel, "valid")
     out = np.ascontiguousarray(pixels.clip(0, 255).astype(np.uint8))
-    image = QImage(out.data, 240, 135, 960, QImage.Format.Format_RGB32).copy()
+    image = QImage(out.data, bw, bh, bw * 4, QImage.Format.Format_RGB32).copy()
     return _fill(image, W, H)
 
 
 def _font(size, bold=False):
-    font = QFont("Arial")
+    font = QFont("Segoe UI")
     font.setPixelSize(size)
     font.setBold(bold)
+    font.setStyleStrategy(
+        QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality
+    )
     return font
 
 
@@ -346,17 +350,15 @@ def _logo():
     return QImage(str(app_logo_path()))
 
 
-def render_frame(template_id, title="", artist="", current="", previous="",
-                 following="", cover_data=None, width=W, height=H,
-                 position_seconds=0.0, show_logo=True, spectrum=None,
-                 beat_level=0.0, include_reactive=True):
-    """Return one frame as a (height, width, 3) BGR uint8 array."""
-    data = bytes(cover_data) if cover_data else b""
+@lru_cache(maxsize=4)
+def _backdrop_base(data, width, height, template_id, show_logo):
+    """Pre-composite blurred artwork, dark scrim, and logo once per track."""
     image = _canvas(width, height)
     p = QPainter(image)
-    p.setRenderHints(QPainter.RenderHint.Antialiasing
-                     | QPainter.RenderHint.TextAntialiasing
-                     | QPainter.RenderHint.SmoothPixmapTransform)
+    p.setRenderHints(
+        QPainter.RenderHint.Antialiasing
+        | QPainter.RenderHint.SmoothPixmapTransform
+    )
     blurred = _blurred(data)
     bg_scale = max(width / blurred.width(), height / blurred.height())
     bg_w = blurred.width() * bg_scale
@@ -366,7 +368,33 @@ def render_frame(template_id, title="", artist="", current="", previous="",
         blurred,
     )
     p.fillRect(QRectF(0, 0, width, height), QColor(0, 0, 0, 165))
+    if show_logo:
+        logo = _logo()
+        if not logo.isNull():
+            scale = min(width / W, height / H)
+            offset_x = (width - W * scale) / 2
+            offset_y = (height - H * scale) / 2
+            p.translate(offset_x, offset_y)
+            p.scale(scale, scale)
+            size = logo.size().scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio)
+            top = 50 if template_id == "bars" else 940
+            p.drawImage(QRectF(60, top, size.width(), size.height()), logo)
+    p.end()
+    return image
 
+
+def _render_frame_image(template_id, title="", artist="", current="", previous="",
+                        following="", cover_data=None, width=W, height=H,
+                        position_seconds=0.0, show_logo=True, spectrum=None,
+                        beat_level=0.0, include_reactive=True):
+    data = bytes(cover_data) if cover_data else b""
+    image = _backdrop_base(data, width, height, template_id, bool(show_logo)).copy()
+    p = QPainter(image)
+    p.setRenderHints(
+        QPainter.RenderHint.Antialiasing
+        | QPainter.RenderHint.TextAntialiasing
+        | QPainter.RenderHint.SmoothPixmapTransform
+    )
     scale = min(width / W, height / H)
     offset_x = (width - W * scale) / 2
     offset_y = (height - H * scale) / 2
@@ -378,23 +406,96 @@ def render_frame(template_id, title="", artist="", current="", previous="",
         width / scale,
         height / scale,
     )
-    state = {"title": title, "artist": artist, "cover": _cover(data),
-             "lines": (current, previous, following),
-             "angle": (position_seconds * 45) % 360,
-             "time": position_seconds,
-             "canvas": canvas_rect,
-             "spectrum": spectrum,
-             "beat_level": beat_level,
-             "include_reactive": include_reactive}
+    state = {
+        "title": title,
+        "artist": artist,
+        "cover": _cover(data),
+        "lines": (current, previous, following),
+        "angle": (position_seconds * 45) % 360,
+        "time": position_seconds,
+        "canvas": canvas_rect,
+        "spectrum": spectrum,
+        "beat_level": beat_level,
+        "include_reactive": include_reactive,
+    }
     _DRAWERS.get(template_id, _draw_disc)(p, state)
-    logo = _logo() if show_logo else QImage()
-    if not logo.isNull():
-        size = logo.size().scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio)
-        # Bars uses the bottom edge, so its logo sits at the top.
-        top = 50 if template_id == "bars" else 940
-        p.drawImage(QRectF(60, top, size.width(), size.height()), logo)
     p.end()
+    return image
 
+
+def render_frame_image(template_id, title="", artist="", current="", previous="",
+                       following="", cover_data=None, width=W, height=H,
+                       position_seconds=0.0, show_logo=True, spectrum=None,
+                       beat_level=0.0, include_reactive=True) -> QImage:
+    """Return one crisp ARGB32 QImage directly at the requested physical resolution."""
+    return _render_frame_image(
+        template_id,
+        title=title,
+        artist=artist,
+        current=current,
+        previous=previous,
+        following=following,
+        cover_data=cover_data,
+        width=width,
+        height=height,
+        position_seconds=position_seconds,
+        show_logo=show_logo,
+        spectrum=spectrum,
+        beat_level=beat_level,
+        include_reactive=include_reactive,
+    )
+
+
+def render_frame_bgra(template_id, title="", artist="", current="", previous="",
+                      following="", cover_data=None, width=W, height=H,
+                      position_seconds=0.0, show_logo=True, spectrum=None,
+                      beat_level=0.0, include_reactive=True) -> bytes:
+    """Fast zero-conversion BGRA bytes for live FFmpeg video piping."""
+    image = _render_frame_image(
+        template_id,
+        title=title,
+        artist=artist,
+        current=current,
+        previous=previous,
+        following=following,
+        cover_data=cover_data,
+        width=width,
+        height=height,
+        position_seconds=position_seconds,
+        show_logo=show_logo,
+        spectrum=spectrum,
+        beat_level=beat_level,
+        include_reactive=include_reactive,
+    )
+    ptr = image.constBits()
+    ptr.setsize(image.sizeInBytes())
+    if image.bytesPerLine() == width * 4:
+        return bytes(ptr)
+    rows = np.frombuffer(ptr, np.uint8).reshape(height, image.bytesPerLine())
+    return np.ascontiguousarray(rows[:, :width * 4]).tobytes()
+
+
+def render_frame(template_id, title="", artist="", current="", previous="",
+                 following="", cover_data=None, width=W, height=H,
+                 position_seconds=0.0, show_logo=True, spectrum=None,
+                 beat_level=0.0, include_reactive=True):
+    """Return one frame as a (height, width, 3) BGR uint8 array."""
+    image = _render_frame_image(
+        template_id,
+        title=title,
+        artist=artist,
+        current=current,
+        previous=previous,
+        following=following,
+        cover_data=cover_data,
+        width=width,
+        height=height,
+        position_seconds=position_seconds,
+        show_logo=show_logo,
+        spectrum=spectrum,
+        beat_level=beat_level,
+        include_reactive=include_reactive,
+    )
     image = image.convertToFormat(QImage.Format.Format_BGR888)
     ptr = image.constBits()
     ptr.setsize(image.sizeInBytes())
