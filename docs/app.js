@@ -178,7 +178,7 @@
   function safeUrl(url) {
     if (typeof url !== "string") return "";
     const t = url.trim();
-    return /^https?:\/\//i.test(t) || t.startsWith("./") || t.startsWith("/") ? t : "";
+    return /^https?:\/\//i.test(t) || t.startsWith("./") || t.startsWith("../") || t.startsWith("/") ? t : "";
   }
 
   function safeRemoteUrl(url) {
@@ -718,41 +718,97 @@
       .join("");
   }
 
-  /* ---------------- Render: Features Gallery ---------------- */
+  /* ---------------- Render: Features Slideshow & Lightbox ---------------- */
 
-  function getShots() {
-    const raw = Array.isArray(window.NYIMBO_SCREENSHOTS) ? window.NYIMBO_SCREENSHOTS : [];
-    return raw.map((x) => (typeof x === "string" ? x : x?.src)).map(safeUrl).filter(Boolean);
+  const DEFAULT_SCREENSHOTS = [
+    {
+      file: "screenshots/1.0%20Album%20Playing.png",
+      title: "Album playback & synced lyrics",
+      desc: "Browse albums with live lyrics and a reactive waveform.",
+    },
+    {
+      file: "screenshots/2.0%20Loop.png",
+      title: "A–B section loop",
+      desc: "Repeat any chorus or verse directly on the waveform.",
+    },
+    {
+      file: "screenshots/3.0%20Sync%20Lyrics.png",
+      title: "Interactive lyric sync",
+      desc: "Tap line-by-line while playing to time lyrics accurately.",
+    },
+    {
+      file: "screenshots/3.1%20Tamplates.png",
+      title: "Nine live visual templates",
+      desc: "Switch live between Disc, Vinyl, Cassette, Polaroid, and more.",
+    },
+    {
+      file: "screenshots/4.0%20Metadata.png",
+      title: "Built-in metadata editor",
+      desc: "Click cover art to edit titles, artists, genre, and artwork.",
+    },
+    {
+      file: "screenshots/5.0%20Pop-out%20Video.png",
+      title: "Pop-out video with captions",
+      desc: "Detach music videos into an always-on-top mini player.",
+    },
+    {
+      file: "screenshots/6.0%20Light%20Theme.png",
+      title: "Dark & Light themes",
+      desc: "Switch seamlessly between crisp Dark and Light modes.",
+    },
+    {
+      file: "screenshots/7.0%20Floating%20Lyrics.png",
+      title: "Floating desktop lyrics",
+      desc: "Keep synced lyrics floating cleanly over your desktop.",
+    },
+  ];
+
+  function resolveShotUrl(entry) {
+    if (typeof entry === "string") return safeUrl(entry);
+    if (entry?.src) return safeUrl(entry.src);
+    if (entry?.file) {
+      const clean = String(entry.file).replace(/^\/+/, "");
+      return safeUrl(`${ASSET_BASE}/${clean}`);
+    }
+    return "";
   }
 
-  function renderGallery() {
-    const grid = byId("screenshotsGallery");
-    if (!grid) return;
-    const shots = getShots();
-    if (!shots.length) {
-      grid.innerHTML = "";
-      return;
-    }
-    const single = shots.length === 1;
-    grid.innerHTML = shots
-      .map(
-        (src, i) => `
-        <button type="button" class="shot${single ? " single" : ""}" data-shot="${i}" aria-label="View screenshot ${i + 1}">
-          <img src="${esc(src)}" alt="Nyimbo screenshot ${i + 1}" loading="${i === 0 ? "eager" : "lazy"}" />
-        </button>`
-      )
-      .join("");
+  function getShots() {
+    const raw =
+      Array.isArray(window.NYIMBO_SCREENSHOTS) && window.NYIMBO_SCREENSHOTS.length
+        ? window.NYIMBO_SCREENSHOTS
+        : DEFAULT_SCREENSHOTS;
+    return raw
+      .map((item, i) => {
+        const src = resolveShotUrl(item);
+        if (!src) return null;
+        return {
+          src,
+          step: item?.step || String(i + 1).padStart(2, "0"),
+          title: item?.title || `Screenshot ${i + 1}`,
+          desc: item?.desc || "",
+        };
+      })
+      .filter(Boolean);
   }
 
   function openLightbox(index) {
     const shots = getShots();
     const modal = byId("lightbox");
     const img = byId("lightboxImg");
+    const titleEl = byId("lightboxTitle");
+    const descEl = byId("lightboxDesc");
+    const captionEl = byId("lightboxCaption");
     const prev = byId("lightboxPrev");
     const next = byId("lightboxNext");
     if (!modal || !img || !shots.length) return;
     state.lightboxIndex = (index + shots.length) % shots.length;
-    img.src = shots[state.lightboxIndex];
+    const current = shots[state.lightboxIndex];
+    img.src = current.src;
+    img.alt = current.title;
+    if (titleEl) titleEl.textContent = current.title;
+    if (descEl) descEl.textContent = current.desc;
+    if (captionEl) captionEl.hidden = !current.title && !current.desc;
     if (prev) prev.hidden = shots.length < 2;
     if (next) next.hidden = shots.length < 2;
     modal.hidden = false;
@@ -764,6 +820,116 @@
     if (!modal || modal.hidden) return;
     modal.hidden = true;
     document.body.style.overflow = "";
+  }
+
+  function initScreenshotSlideshow() {
+    const section = byId("walkthroughSection");
+    const deck = byId("stackDeck");
+    const captionEl = byId("stackCaption");
+    const titleEl = byId("stackTitle");
+    const descEl = byId("stackDesc");
+    if (!deck) return;
+
+    const shots = getShots();
+    if (!shots.length) {
+      if (section) section.hidden = true;
+      return;
+    }
+
+    const inner = document.createElement("div");
+    inner.className = "stack-deck-inner";
+    inner.innerHTML = shots
+      .map(
+        (s, i) => `
+        <button
+          type="button"
+          class="stack-card"
+          data-card="${i}"
+          data-depth="${i <= 3 ? i : "back"}"
+          aria-label="Open ${esc(s.title)} fullscreen"
+        >
+          <img
+            src="${esc(s.src)}"
+            alt="${esc(s.title)}"
+            loading="${i < 3 ? "eager" : "lazy"}"
+            decoding="async"
+          />
+        </button>`
+      )
+      .join("");
+    deck.replaceChildren(inner);
+
+    const cards = [...inner.querySelectorAll(".stack-card")];
+    let activeIdx = 0;
+    let isShuffling = false;
+    let swapTimer = null;
+    let shuffleTimer = null;
+
+    const renderCaption = (idx, animate = true) => {
+      const current = shots[idx];
+      if (!current) return;
+      const applyText = () => {
+        if (titleEl) titleEl.textContent = current.title;
+        if (descEl) descEl.textContent = current.desc;
+      };
+      if (!animate || !captionEl) {
+        applyText();
+        return;
+      }
+      captionEl.classList.add("is-swapping");
+      window.clearTimeout(swapTimer);
+      swapTimer = window.setTimeout(() => {
+        applyText();
+        captionEl.classList.remove("is-swapping");
+      }, 160);
+    };
+
+    const syncDepths = (frontIdx, enteringIdx = -1) => {
+      cards.forEach((card, i) => {
+        if (i === enteringIdx) return;
+        const depth = (frontIdx - i + shots.length) % shots.length;
+        card.dataset.depth = depth <= 3 ? String(depth) : "back";
+        card.tabIndex = depth === 0 ? 0 : -1;
+        card.setAttribute("aria-hidden", depth === 0 ? "false" : "true");
+      });
+    };
+
+    const shuffleNext = () => {
+      if (isShuffling || shots.length < 2) return;
+      const modal = byId("lightbox");
+      if (modal && !modal.hidden) return;
+
+      isShuffling = true;
+      const nextIdx = (activeIdx + 1) % shots.length;
+      const enteringCard = cards[nextIdx];
+
+      activeIdx = nextIdx;
+      renderCaption(activeIdx, true);
+
+      // Push existing stack down one 3D layer while new card glides in smoothly from the left
+      syncDepths(activeIdx, nextIdx);
+      enteringCard.dataset.depth = "0";
+      enteringCard.dataset.state = "entering";
+      enteringCard.tabIndex = 0;
+      enteringCard.setAttribute("aria-hidden", "false");
+
+      window.setTimeout(() => {
+        delete enteringCard.dataset.state;
+        isShuffling = false;
+      }, 720);
+    };
+
+    cards.forEach((card, i) => {
+      card.addEventListener("click", () => {
+        if (i === activeIdx) openLightbox(i);
+      });
+    });
+
+    syncDepths(0);
+    renderCaption(0, false);
+
+    window.clearInterval(shuffleTimer);
+    shuffleTimer = window.setInterval(shuffleNext, 3400);
   }
 
   function renderPage() {
@@ -894,6 +1060,17 @@
       byId("lightboxPrev")?.addEventListener("click", () => openLightbox(state.lightboxIndex - 1));
       byId("lightboxNext")?.addEventListener("click", () => openLightbox(state.lightboxIndex + 1));
       modal?.addEventListener("click", (e) => { if (e.target === modal) closeLightbox(); });
+
+      let lbTouchX = null;
+      modal?.addEventListener("touchstart", (e) => {
+        if (e.touches && e.touches.length === 1) lbTouchX = e.touches[0].clientX;
+      }, { passive: true });
+      modal?.addEventListener("touchend", (e) => {
+        if (lbTouchX === null || !e.changedTouches?.length) return;
+        const dx = e.changedTouches[0].clientX - lbTouchX;
+        lbTouchX = null;
+        if (Math.abs(dx) > 45) openLightbox(dx < 0 ? state.lightboxIndex + 1 : state.lightboxIndex - 1);
+      }, { passive: true });
     }
   }
 
@@ -902,15 +1079,15 @@
   const APP_FEATURES = [
     { title: "Know the lyrics", desc: "Real-time synced lyrics that move with every line." },
     { title: "Auto-fetch LRC lyrics", desc: "Downloads and embeds lyrics from lrclib.net automatically." },
-    { title: "Floating lyrics & video", desc: "Keep lyrics or video on top while you work." },
+    { title: "A–B section looping", desc: "Repeat any chorus or verse directly on the waveform." },
+    { title: "Floating lyrics & video", desc: "Keep lyrics or pop-out video on top while you work." },
+    { title: "Nine visual templates", desc: "Switch live between Disc, Vinyl, Cassette, Polaroid, Bars, and more." },
+    { title: "Instant lyric video recording", desc: "Capture MP4 lyric videos live with zero post-export wait." },
     { title: "10-band equalizer", desc: "Shape your sound from 31 Hz to 16 kHz in real time." },
-    { title: "Live audio visualizer", desc: "Reactive visuals driven directly by your music." },
-    { title: "Record lyric videos", desc: "Export MP4 lyric videos with built-in templates." },
-    { title: "Direct YouTube upload", desc: "Publish rendered lyric videos straight from the app." },
-    { title: "Manual lyric sync", desc: "Fine-tune timestamps line by line for exact timing." },
-    { title: "Tag & artwork editor", desc: "Edit titles, artists, albums, and embedded covers." },
-    { title: "Library & playlists", desc: "Organize albums, singles, and videos in one place." },
-    { title: "Five built-in themes", desc: "Switch between Dark, Light, Midnight, Sunset, and Forest." },
+    { title: "Direct YouTube upload", desc: "Publish recorded lyric videos straight from Connected Accounts." },
+    { title: "Interactive lyric sync", desc: "Fine-tune timestamps line by line for exact timing." },
+    { title: "Metadata & artwork editor", desc: "Click any cover art to edit titles, credits, and artwork." },
+    { title: "Dark & Light themes", desc: "Clean monochrome Dark and Light modes tuned for clarity." },
     { title: "Windows & Linux", desc: "Native builds with built-in update checks." },
   ];
 
@@ -1069,13 +1246,16 @@
 
   /* ---------------- Init ---------------- */
 
+  const footerYear = byId("footerYear");
+  if (footerYear) footerYear.textContent = String(new Date().getFullYear());
+
   initTheme();
   applyLogos();
   bind();
 
   if (PAGE === "features") {
     initFeatureVideo();
-    initFeatureLyrics();
+    initScreenshotSlideshow();
   }
   loadReleases();
 })();

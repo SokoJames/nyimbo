@@ -17,24 +17,25 @@
   <body data-page="downloads" data-base="..">
     <div class="wallpaper" id="logoWallpaper" aria-hidden="true"></div>
 
-    <div class="announce-bar" id="announceBar" hidden>
-      <div class="wrap announce-inner">
-        <a class="announce-link" href="../releases/" id="announceText"></a>
-        <button type="button" class="announce-close" id="announceClose" aria-label="Dismiss">&times;</button>
+    <div class="site-top">
+      <div class="announce-bar" id="announceBar" hidden>
+        <div class="wrap announce-inner">
+          <a class="announce-link" href="../releases/" id="announceText"></a>
+          <button type="button" class="announce-close" id="announceClose" aria-label="Dismiss">&times;</button>
+        </div>
       </div>
-    </div>
 
-    <header class="site-header">
+      <header class="site-header">
       <div class="wrap header-inner">
-        <a class="brand" href="../download/">
+        <a class="brand" href="../features/">
           <img class="brand-logo" id="brandLogo" src="../assets/logo.png" alt="" width="24" height="26" />
           <span>Nyimbo</span>
         </a>
 
         <nav class="nav" aria-label="Main">
+          <a href="../features/">Features</a>
           <a class="active" href="../download/" aria-current="page">Downloads</a>
           <a href="../releases/">Releases</a>
-          <a href="../features/">Features</a>
         </nav>
 
         <div class="header-actions">
@@ -55,7 +56,8 @@
           </a>
         </div>
       </div>
-    </header>
+      </header>
+    </div>
 
     <main class="downloads-main">
       <div class="wrap">
@@ -110,7 +112,7 @@
 
     <footer class="site-footer">
       <div class="wrap footer-inner">
-        <span>&copy; 2026 Nyimbo</span>
+        <span>&copy; <span id="footerYear">2026</span> Nyimbo</span>
         <div class="footer-links">
           <a href="https://github.com/sokojames/nyimbo" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/sokojames/nyimbo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>

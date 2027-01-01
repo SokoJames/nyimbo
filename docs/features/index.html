@@ -17,24 +17,25 @@
   <body data-page="features" data-base="..">
     <div class="wallpaper" id="logoWallpaper" aria-hidden="true"></div>
 
-    <div class="announce-bar" id="announceBar" hidden>
-      <div class="wrap announce-inner">
-        <a class="announce-link" href="../releases/" id="announceText"></a>
-        <button type="button" class="announce-close" id="announceClose" aria-label="Dismiss">&times;</button>
+    <div class="site-top">
+      <div class="announce-bar" id="announceBar" hidden>
+        <div class="wrap announce-inner">
+          <a class="announce-link" href="../releases/" id="announceText"></a>
+          <button type="button" class="announce-close" id="announceClose" aria-label="Dismiss">&times;</button>
+        </div>
       </div>
-    </div>
 
-    <header class="site-header">
+      <header class="site-header">
       <div class="wrap header-inner">
-        <a class="brand" href="../download/">
+        <a class="brand" href="../features/">
           <img class="brand-logo" id="brandLogo" src="../assets/logo.png" alt="" width="22" height="24" />
           <span>Nyimbo</span>
         </a>
 
         <nav class="nav" aria-label="Main">
+          <a class="active" href="../features/" aria-current="page">Features</a>
           <a href="../download/">Downloads</a>
           <a href="../releases/">Releases</a>
-          <a class="active" href="../features/" aria-current="page">Features</a>
         </nav>
 
         <div class="header-actions">
@@ -76,7 +77,8 @@
           </a>
         </div>
       </div>
-    </header>
+      </header>
+    </div>
 
     <main class="features-main">
       <div class="wrap features-split">
@@ -86,7 +88,7 @@
           <video
             class="feature-video"
             id="featureVideo"
-            src="../Nyimbo%20-%20Home%20Page%20Video.mp4"
+            src="../screenshots/8.0%20Lyric%20Video.mp4"
             autoplay
             loop
             playsinline
@@ -97,17 +99,33 @@
           </div>
         </div>
 
-        <section class="lyrics-showcase" aria-label="App features">
-          <div class="lyrics-viewport" id="lyricsViewport">
-            <ul class="lyrics-track" id="lyricsTrack"></ul>
+        <section class="stack-showcase" id="walkthroughSection" aria-label="App screenshots slideshow">
+          <div class="stack-caption" id="stackCaption" aria-live="polite">
+            <h2 class="stack-title" id="stackTitle"></h2>
+            <p class="stack-desc" id="stackDesc"></p>
           </div>
+
+          <div class="stack-deck" id="stackDeck" aria-roledescription="carousel" aria-label="Automated 3D screenshot deck"></div>
         </section>
       </div>
     </main>
 
+    <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot viewer" hidden>
+      <button type="button" class="lb-btn lb-close" id="lightboxClose" aria-label="Close">&times;</button>
+      <button type="button" class="lb-btn lb-prev" id="lightboxPrev" aria-label="Previous">&lsaquo;</button>
+      <figure class="lb-figure">
+        <img class="lb-img" id="lightboxImg" src="" alt="" />
+        <figcaption class="lb-caption" id="lightboxCaption">
+          <strong class="lb-title" id="lightboxTitle"></strong>
+          <span class="lb-desc" id="lightboxDesc"></span>
+        </figcaption>
+      </figure>
+      <button type="button" class="lb-btn lb-next" id="lightboxNext" aria-label="Next">&rsaquo;</button>
+    </div>
+
     <footer class="site-footer">
       <div class="wrap footer-inner">
-        <span>&copy; 2026 Nyimbo</span>
+        <span>&copy; <span id="footerYear">2026</span> Nyimbo</span>
         <div class="footer-links">
           <a href="https://github.com/sokojames/nyimbo" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/sokojames/nyimbo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
@@ -116,6 +134,7 @@
     </footer>
 
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script src="../screenshots.js" defer></script>
     <script src="../app.js" defer></script>
   </body>
 </html>
